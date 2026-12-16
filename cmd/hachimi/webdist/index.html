@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#f7f7f8" />
+  <title>HachimiLive</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <span class="brand-name">HachimiLive</span>
+        <span class="status-inline">
+          <span id="status-dot" class="status-dot status-dot--warn"></span>
+          <span id="status-text" class="status-text">Initializing</span>
+        </span>
+        <div id="live-pill" class="live-pill" aria-live="polite">
+          <span id="live-pill-dot" class="live-pill-dot"></span>
+          <span id="live-pill-tag" class="live-pill-tag">STANDBY</span>
+          <span id="live-pill-sep" class="live-pill-sep" hidden>·</span>
+          <span id="live-phase" class="live-pill-phase" hidden></span>
+          <span id="live-latency" class="live-pill-latency" hidden></span>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <div class="mode-switch" role="group" aria-label="Live mode">
+          <button
+            id="mode-silent-btn"
+            class="mode-btn mode-btn--active"
+            type="button"
+            aria-pressed="true"
+            title="Silent mode — 0-audio fast actuator"
+          >
+            Silent
+          </button>
+          <button
+            id="mode-voice-btn"
+            class="mode-btn"
+            type="button"
+            aria-pressed="false"
+            title="Voice mode — bidirectional spoken co-pilot"
+          >
+            <svg class="mode-btn-icon" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M2.5 5.5v3M5.5 3.5v7M8.5 4.5v5M11.5 5.5v3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+            Voice
+          </button>
+        </div>
+
+        <select id="model-select" class="model-select" aria-label="Model"></select>
+        <button id="window-shelf-btn" class="tool-btn" type="button" aria-expanded="false">Windows</button>
+        <button id="stop-task-btn" class="tool-btn tool-btn--stop" type="button" hidden>Stop</button>
+        <button id="takeover-btn" class="tool-btn" type="button">Take Control</button>
+        <button id="transcript-toggle-btn" class="tool-btn" type="button" aria-pressed="true">Transcript</button>
+      </div>
+    </header>
+
+    <div id="error-banner" class="error-banner" hidden>
+      <span id="error-banner-text"></span>
+      <button id="error-banner-close" class="error-banner-close" type="button" aria-label="Dismiss">×</button>
+    </div>
+
+    <div id="vdd-banner" class="vdd-banner" hidden>
+      <span id="vdd-banner-text" class="vdd-banner-text">Using primary monitor. Enable a background virtual display to keep your desktop free.</span>
+      <div class="vdd-banner-actions">
+        <button id="vdd-install-btn" class="primary-btn vdd-install-btn" type="button">Enable Virtual Display</button>
+        <button id="vdd-banner-close" class="icon-btn" type="button" aria-label="Dismiss">×</button>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <main class="stage-column">
+        <section id="window-shelf" class="window-shelf" aria-label="Windows" hidden>
+          <div class="window-shelf-header">
+            <span class="window-shelf-hint">Drag a window into the display below</span>
+            <div class="window-shelf-actions">
+              <button id="window-refresh-btn" class="text-btn" type="button">Refresh</button>
+              <button id="window-shelf-close-btn" class="icon-btn" type="button" aria-label="Close">×</button>
+            </div>
+          </div>
+          <div id="window-shelf-list" class="window-shelf-strip">
+            <div class="window-shelf-empty">Loading windows…</div>
+          </div>
+        </section>
+
+        <div class="viewport-well">
+          <div class="viewport-stage">
+            <div id="viewport-frame" class="viewport-frame" tabindex="0">
+              <canvas id="viewport-canvas" class="stream-canvas" aria-label="Virtual display"></canvas>
+              <canvas id="overlay-canvas" class="overlay-canvas"></canvas>
+
+              <div id="viewport-drop-overlay" class="viewport-drop-overlay" aria-hidden="true">
+                <span class="viewport-drop-label">Drop to move into display</span>
+              </div>
+
+              <div id="viewport-placeholder" class="viewport-placeholder">
+                <div id="placeholder-waiting" class="placeholder-content">
+                  <div class="placeholder-title">Waiting for virtual display</div>
+                  <div class="placeholder-sub">Open Windows above and drag a window into the display.</div>
+                </div>
+
+                <div id="permission-card" class="perm-card" hidden>
+                  <div class="perm-card-title">Permissions required</div>
+
+                  <div class="perm-rows">
+                    <div class="perm-row">
+                      <div class="perm-row-meta">
+                        <span class="perm-row-name">Screen Recording</span>
+                        <span id="perm-screen-status" class="perm-row-status perm-row-status--err">Not granted</span>
+                      </div>
+                      <button id="perm-screen-btn" class="tool-btn" type="button">Open Settings</button>
+                    </div>
+
+                    <div class="perm-row">
+                      <div class="perm-row-meta">
+                        <span class="perm-row-name">Accessibility</span>
+                        <span id="perm-ax-status" class="perm-row-status perm-row-status--warn">Not granted</span>
+                      </div>
+                      <button id="perm-ax-btn" class="tool-btn" type="button">Open Settings</button>
+                    </div>
+                  </div>
+
+                  <div class="perm-footer">
+                    <div id="perm-note" class="perm-note">Enable both permissions in System Settings, then restart HachimiLive.</div>
+                    <button id="perm-retry-btn" class="primary-btn" type="button">Re-check</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="hud-toast" class="hud-toast" hidden></div>
+
+              <div id="hud-thought" class="hud-thought" hidden>
+                <span id="hud-thought-dot" class="hud-thought-dot" aria-hidden="true"></span>
+                <span id="hud-thought-text" class="hud-thought-text"></span>
+              </div>
+
+              <div id="high-risk-card" class="high-risk-card" hidden>
+                <div class="high-risk-head">
+                  <span class="high-risk-tag">Confirm action</span>
+                  <span id="high-risk-countdown" class="high-risk-timer">2.5s</span>
+                </div>
+                <div id="high-risk-action" class="high-risk-action"></div>
+                <div id="high-risk-reason" class="high-risk-reason"></div>
+                <div class="high-risk-actions">
+                  <button id="high-risk-reject" class="tool-btn" type="button">Cancel (Esc)</button>
+                  <button id="high-risk-approve" class="danger-btn" type="button">Approve</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="command-dock-wrap">
+          <form id="command-form" class="command-dock" autocomplete="off">
+            <button
+              id="mic-btn"
+              class="mic-btn"
+              type="button"
+              aria-pressed="false"
+              aria-label="Toggle live microphone"
+              title="Toggle live microphone (Ctrl+Space)"
+            >
+              <svg class="mic-btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="5.5" y="2" width="5" height="7.5" rx="2.5" stroke="currentColor" stroke-width="1.4" />
+                <path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2M5.8 14.2h4.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+            </button>
+            <input
+              id="command-input"
+              class="command-input"
+              type="text"
+              placeholder="Enter an instruction, or press Ctrl+Space to talk…"
+              spellcheck="false"
+            />
+            <button id="command-submit" class="command-send" type="submit">Send</button>
+          </form>
+        </div>
+      </main>
+
+      <aside id="transcript-panel" class="transcript-panel">
+        <div class="transcript-header">
+          <span class="transcript-title">Transcript</span>
+          <button id="transcript-clear-btn" class="text-btn" type="button">Clear</button>
+        </div>
+        <div id="transcript-list" class="transcript-list">
+          <div class="transcript-empty">No activity yet</div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

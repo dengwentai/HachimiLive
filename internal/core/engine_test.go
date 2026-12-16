@@ -1,0 +1,1158 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type initialTurnCall struct {
+	JPEG []byte
+	Text string
+}
+
+type fakeLiveSession struct {
+	mu           sync.Mutex
+	eventsCh     chan LiveServerEvent
+	initialTurns []initialTurnCall
+	videos       [][]byte
+	audios       [][]byte
+	audioEnds    int
+	texts        []string
+	toolResps    [][]LiveToolResponse
+	closed       bool
+
+	notifyCh chan struct{}
+}
+
+func newFakeLiveSession() *fakeLiveSession {
+	return &fakeLiveSession{
+		eventsCh: make(chan LiveServerEvent, 64),
+		notifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (s *fakeLiveSession) signal() {
+	select {
+	case s.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *fakeLiveSession) SendInitialTurn(_ context.Context, jpg []byte, text string) error {
+	s.mu.Lock()
+	cp := append([]byte(nil), jpg...)
+	s.initialTurns = append(s.initialTurns, initialTurnCall{JPEG: cp, Text: text})
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) SendRealtimeVideo(_ context.Context, jpg []byte) error {
+	s.mu.Lock()
+	s.videos = append(s.videos, append([]byte(nil), jpg...))
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) SendRealtimeAudio(_ context.Context, pcm16k []byte) error {
+	s.mu.Lock()
+	s.audios = append(s.audios, append([]byte(nil), pcm16k...))
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) SendAudioStreamEnd(_ context.Context) error {
+	s.mu.Lock()
+	s.audioEnds++
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) SendRealtimeText(_ context.Context, text string) error {
+	s.mu.Lock()
+	s.texts = append(s.texts, text)
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) SendToolResponses(_ context.Context, responses []LiveToolResponse) error {
+	s.mu.Lock()
+	cp := make([]LiveToolResponse, len(responses))
+	copy(cp, responses)
+	s.toolResps = append(s.toolResps, cp)
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) Events() <-chan LiveServerEvent {
+	return s.eventsCh
+}
+
+func (s *fakeLiveSession) Close() error {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.eventsCh)
+	}
+	s.mu.Unlock()
+	s.signal()
+	return nil
+}
+
+func (s *fakeLiveSession) waitFor(t *testing.T, desc string, pred func(*fakeLiveSession) bool) {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		s.mu.Lock()
+		ok := pred(s)
+		s.mu.Unlock()
+		if ok {
+			return
+		}
+		select {
+		case <-s.notifyCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+	}
+}
+
+type fakeLiveDialer struct {
+	mu       sync.Mutex
+	sessions []*fakeLiveSession
+	params   []LiveConnectParams
+}
+
+func (d *fakeLiveDialer) Connect(_ context.Context, params LiveConnectParams) (LiveSession, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.params = append(d.params, params)
+	sess := newFakeLiveSession()
+	d.sessions = append(d.sessions, sess)
+	return sess, nil
+}
+
+func (d *fakeLiveDialer) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.sessions)
+}
+
+func (d *fakeLiveDialer) latestSession() *fakeLiveSession {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.sessions) == 0 {
+		return nil
+	}
+	return d.sessions[len(d.sessions)-1]
+}
+
+type fakeDriver struct {
+	mu             sync.Mutex
+	width          int
+	height         int
+	captureJPEG    []byte
+	zoomCaptureBox *NormBox
+	axSnap         AXSnapshot
+	elements       map[[2]int]ElementInfo
+	chunks         []ExecuteChunkRequest
+	canceledChunks []uint64
+	windows        []WindowSummary
+	movedWindows   []uint32
+	launchedApps   []string
+
+	executeHook func(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error)
+	chunkEnter  chan uint64
+}
+
+func newFakeDriver() *fakeDriver {
+	return &fakeDriver{
+		width:       1280,
+		height:      800,
+		captureJPEG: []byte("frame-initial-jpeg"),
+		elements:    make(map[[2]int]ElementInfo),
+		chunkEnter:  make(chan uint64, 8),
+	}
+}
+
+func (d *fakeDriver) Capture(_ context.Context, mode string, zoomBox *NormBox) (FrameBundle, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if mode == "zoom" && zoomBox != nil {
+		cp := *zoomBox
+		d.zoomCaptureBox = &cp
+	}
+	jpg := append([]byte(nil), d.captureJPEG...)
+	status := FrameStatic
+	if mode == "zoom" {
+		status = FrameZoomCrop
+	}
+	return FrameBundle{
+		Seq:    1,
+		Width:  d.width,
+		Height: d.height,
+		Status: status,
+		PNGs:   [][]byte{jpg},
+	}, nil
+}
+
+func (d *fakeDriver) ExecuteChunk(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+	d.mu.Lock()
+	cpActions := append([]Action(nil), req.Actions...)
+	reqCopy := req
+	reqCopy.Actions = cpActions
+	d.chunks = append(d.chunks, reqCopy)
+	hook := d.executeHook
+	jpg := append([]byte(nil), d.captureJPEG...)
+	w, h := d.width, d.height
+	d.mu.Unlock()
+
+	select {
+	case d.chunkEnter <- req.ChunkID:
+	default:
+	}
+
+	if hook != nil {
+		return hook(ctx, reqCopy)
+	}
+	return ChunkResult{
+		ChunkID:       req.ChunkID,
+		ExecutedCount: len(req.Actions),
+		LayerUsed:     "CG",
+		Frame: FrameBundle{
+			Seq:    req.ChunkID + 1,
+			Width:  w,
+			Height: h,
+			Status: FrameStatic,
+			PNGs:   [][]byte{jpg},
+		},
+	}, nil
+}
+
+func (d *fakeDriver) CancelChunk(_ context.Context, chunkID uint64) error {
+	d.mu.Lock()
+	d.canceledChunks = append(d.canceledChunks, chunkID)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *fakeDriver) GetElementAt(_ context.Context, x, y int) (ElementInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if el, ok := d.elements[[2]int{x, y}]; ok {
+		return el, nil
+	}
+	return ElementInfo{}, nil
+}
+
+func (d *fakeDriver) CaptureAXSnapshot(_ context.Context) (AXSnapshot, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.axSnap, nil
+}
+
+func (d *fakeDriver) ListWindowSummaries(_ context.Context) ([]WindowSummary, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]WindowSummary(nil), d.windows...), nil
+}
+
+func (d *fakeDriver) MoveWindowToVirtual(_ context.Context, windowID uint32) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.movedWindows = append(d.movedWindows, windowID)
+	for i := range d.windows {
+		if d.windows[i].WindowID == windowID {
+			d.windows[i].OnVirtualDisplay = true
+		}
+	}
+	return nil
+}
+
+func (d *fakeDriver) LaunchApp(_ context.Context, appName string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.launchedApps = append(d.launchedApps, appName)
+	d.windows = append(d.windows, WindowSummary{
+		WindowID:         901,
+		AppName:          "Notepad",
+		Title:            "Untitled - Notepad",
+		OnVirtualDisplay: false,
+	})
+	return "Notepad", nil
+}
+
+type eventCollector struct {
+	mu       sync.Mutex
+	events   []OrchestratorEvent
+	notifyCh chan struct{}
+}
+
+func newEventCollector() *eventCollector {
+	return &eventCollector{notifyCh: make(chan struct{}, 1)}
+}
+
+func (c *eventCollector) record(ev OrchestratorEvent) {
+	c.mu.Lock()
+	c.events = append(c.events, ev)
+	c.mu.Unlock()
+	select {
+	case c.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *eventCollector) waitForType(t *testing.T, evType string) OrchestratorEvent {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		c.mu.Lock()
+		for _, ev := range c.events {
+			if ev.Type == evType {
+				c.mu.Unlock()
+				return ev
+			}
+		}
+		c.mu.Unlock()
+		select {
+		case <-c.notifyCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for event type %q", evType)
+		}
+	}
+}
+
+func (c *eventCollector) waitForCount(t *testing.T, evType string, want int) []OrchestratorEvent {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		c.mu.Lock()
+		var matched []OrchestratorEvent
+		for _, ev := range c.events {
+			if ev.Type == evType {
+				matched = append(matched, ev)
+			}
+		}
+		c.mu.Unlock()
+		if len(matched) >= want {
+			return matched
+		}
+		select {
+		case <-c.notifyCh:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d %q events (got %d)", want, evType, len(matched))
+		}
+	}
+}
+
+func TestClickTypeSelectAllCausalToolResponseAndDone(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.axSnap = AXSnapshot{
+		Items: []AXItem{
+			{Key: "input|Search", Line: `input "Search" (640,200)`},
+		},
+	}
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Search for HachimiLive"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	if !orch.HasActiveTask() || orch.ActiveTaskSummary() != "Search for HachimiLive" {
+		t.Fatalf("unexpected active task state: has=%v summary=%q", orch.HasActiveTask(), orch.ActiveTaskSummary())
+	}
+
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+	sess.mu.Lock()
+	initTurn := sess.initialTurns[0]
+	sess.mu.Unlock()
+	if !strings.Contains(initTurn.Text, `input "Search" (500,250)`) {
+		t.Fatalf("initial turn missing normalized [0, 1000] AX coordinates: %q", initTurn.Text)
+	}
+
+	drv.mu.Lock()
+	drv.captureJPEG = []byte("post-click-jpeg")
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		PromptTokens:   120,
+		ResponseTokens: 18,
+		ToolCalls: []LiveToolCall{{
+			ID:   "call-1",
+			Name: "click",
+			Args: map[string]any{
+				"x":    500,
+				"y":    250,
+				"note": "focus search input",
+			},
+		}},
+	}
+
+	sess.waitFor(t, "click tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	drv.mu.Lock()
+	if len(drv.chunks) != 1 || len(drv.chunks[0].Actions) != 1 {
+		t.Fatalf("expected 1 click chunk, got %+v", drv.chunks)
+	}
+	gotClick := drv.chunks[0].Actions[0]
+	drv.captureJPEG = []byte("post-type-jpeg")
+	drv.mu.Unlock()
+
+	if gotClick.A != "click" || gotClick.X != 640 || gotClick.Y != 200 {
+		t.Fatalf("click pixel action = %+v, want click (640, 200)", gotClick)
+	}
+
+	sess.mu.Lock()
+	resp1 := sess.toolResps[0][0]
+	sess.mu.Unlock()
+	if string(resp1.JPEG) != "post-click-jpeg" {
+		t.Fatalf("resp1 JPEG = %q, want post-click-jpeg", string(resp1.JPEG))
+	}
+	axResp, _ := resp1.Response["ax_snapshot"].(string)
+	if !strings.Contains(axResp, `(500,250)`) {
+		t.Fatalf("expected normalized AX snapshot in tool response, got %q", axResp)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "call-2",
+			Name: "type_text",
+			Args: map[string]any{
+				"text":        "HachimiLive",
+				"select_all":  true,
+				"press_enter": true,
+				"note":        "replace text and submit",
+			},
+		}},
+	}
+
+	sess.waitFor(t, "type_text tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+
+	wantSelectAll := "Ctrl+a"
+	if runtime.GOOS == "darwin" {
+		wantSelectAll = "Cmd+a"
+	}
+	drv.mu.Lock()
+	typeActions := drv.chunks[1].Actions
+	drv.mu.Unlock()
+	if len(typeActions) != 3 ||
+		typeActions[0].A != "key" || typeActions[0].K != wantSelectAll ||
+		typeActions[1].A != "type" || typeActions[1].T != "HachimiLive" ||
+		typeActions[2].A != "key" || typeActions[2].K != "Return" {
+		t.Fatalf("unexpected type_text chunk actions: %+v", typeActions)
+	}
+
+	sess.mu.Lock()
+	resp2 := sess.toolResps[1][0]
+	sess.mu.Unlock()
+	notes, _ := resp2.Response["notes"].([]string)
+	if len(notes) != 2 || notes[0] != "focus search input" || notes[1] != "replace text and submit" {
+		t.Fatalf("unexpected rolling working-memory notes: %+v", notes)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "call-3",
+			Name: "done",
+			Args: map[string]any{"summary": "Searched for HachimiLive"},
+		}},
+	}
+
+	doneEv := collector.waitForType(t, "done")
+	if doneEv.Message != "Searched for HachimiLive" {
+		t.Fatalf("done message = %q, want %q", doneEv.Message, "Searched for HachimiLive")
+	}
+	if orch.State() != StateIdle || orch.HasActiveTask() || !orch.LiveConnected() {
+		t.Fatalf("post-done state: state=%s hasTask=%v connected=%v", orch.State(), orch.HasActiveTask(), orch.LiveConnected())
+	}
+	thoughts := collector.waitForCount(t, "thought", 2)
+	if thoughts[0].Note != "focus search input" {
+		t.Fatalf("thought[0] = %+v", thoughts[0])
+	}
+	chunkDones := collector.waitForCount(t, "chunk_done", 3)
+	if chunkDones[0].PromptTokens != 120 || chunkDones[0].ResponseTokens != 18 {
+		t.Fatalf("chunk_done token metrics missing: %+v", chunkDones[0])
+	}
+}
+
+func TestSingleFlightFenceSuppressesWatchDuringActAndStreamsInWatch(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	cfg := DefaultLiveConfig()
+	cfg.WatchFPS = 20.0
+
+	blockAct := make(chan struct{})
+	drv.executeHook = func(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		<-blockAct
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameStatic,
+				PNGs:   [][]byte{[]byte("settled-after-act")},
+			},
+		}, nil
+	}
+
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Click button once"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{
+			{ID: "c1", Name: "click", Args: map[string]any{"x": 100, "y": 100}},
+			{ID: "c2", Name: "click", Args: map[string]any{"x": 200, "y": 200}},
+		},
+	}
+
+	select {
+	case <-drv.chunkEnter:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for primary click to enter ExecuteChunk")
+	}
+
+	if orch.State() != StateActing {
+		t.Fatalf("State() = %s, want acting", orch.State())
+	}
+
+	orch.HandleWatchEvent(FrameBundle{
+		Width:  1280,
+		Height: 800,
+		Status: FrameDynamic,
+		PNGs:   [][]byte{[]byte("concurrent-watch-during-act")},
+	})
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{
+			{ID: "c3", Name: "click", Args: map[string]any{"x": 300, "y": 300}},
+		},
+	}
+	sess.waitFor(t, "fenced response for concurrent c3", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	sess.mu.Lock()
+	fencedC3 := sess.toolResps[0][0]
+	watchVideosDuringAct := len(sess.videos)
+	sess.mu.Unlock()
+
+	if fencedC3.ID != "c3" || fencedC3.Response["skipped"] != "fenced_inspect_updated_frame" {
+		t.Fatalf("expected c3 fenced, got %+v", fencedC3)
+	}
+	if watchVideosDuringAct != 0 {
+		t.Fatalf("expected 0 SendRealtimeVideo during StateActing, got %d", watchVideosDuringAct)
+	}
+
+	close(blockAct)
+	sess.waitFor(t, "primary + extra batch response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+
+	sess.mu.Lock()
+	batchResp := sess.toolResps[1]
+	sess.mu.Unlock()
+	if len(batchResp) != 2 || batchResp[0].ID != "c1" || batchResp[1].ID != "c2" || batchResp[1].Response["skipped"] != "fenced_inspect_updated_frame" {
+		t.Fatalf("unexpected batch responses: %+v", batchResp)
+	}
+
+	drv.mu.Lock()
+	executedCount := len(drv.chunks)
+	drv.executeHook = nil
+	drv.mu.Unlock()
+	if executedCount != 1 {
+		t.Fatalf("expected exactly 1 driver chunk executed, got %d", executedCount)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{
+			{ID: "w1", Name: "wait_screen", Args: map[string]any{"ms": 10}},
+		},
+	}
+	sess.waitFor(t, "wait_screen response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 3 })
+	if orch.State() != StateWatching {
+		t.Fatalf("State() after wait_screen = %s, want watching", orch.State())
+	}
+
+	time.Sleep(60 * time.Millisecond)
+
+	orch.HandleWatchEvent(FrameBundle{Status: FrameNoChange, PNGs: [][]byte{[]byte("ignored-no-change")}})
+	orch.HandleWatchEvent(FrameBundle{Status: FrameDynamic, PNGs: [][]byte{[]byte("live-watch-frame-1")}})
+	orch.HandleWatchEvent(FrameBundle{Status: FrameDynamic, PNGs: [][]byte{[]byte("live-watch-frame-2-throttled")}})
+	time.Sleep(60 * time.Millisecond)
+	orch.HandleWatchEvent(FrameBundle{Status: FrameDynamic, PNGs: [][]byte{[]byte("live-watch-frame-1")}})
+	orch.HandleWatchEvent(FrameBundle{Status: FrameDynamic, PNGs: [][]byte{[]byte("live-watch-frame-3")}})
+
+	sess.mu.Lock()
+	gotVideos := append([][]byte(nil), sess.videos...)
+	sess.mu.Unlock()
+	if len(gotVideos) != 2 || string(gotVideos[0]) != "live-watch-frame-1" || string(gotVideos[1]) != "live-watch-frame-3" {
+		t.Fatalf("unexpected throttled/deduped watch videos: count=%d %q", len(gotVideos), gotVideos)
+	}
+}
+
+func TestRealtimeVoiceFlowAndInterruption(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.captureJPEG = []byte("voice-initial-screen")
+	cfg := DefaultLiveConfig()
+	cfg.Mode = LiveModeVoice
+
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	defer orch.Close()
+
+	pcmIn := []byte{0x01, 0x02, 0x03, 0x04}
+	if err := orch.PushAudioChunk(pcmIn); err != nil {
+		t.Fatalf("PushAudioChunk: %v", err)
+	}
+	if orch.State() != StateWatching || !orch.LiveConnected() {
+		t.Fatalf("expected watching & connected after PushAudioChunk, got state=%s connected=%v", orch.State(), orch.LiveConnected())
+	}
+	if err := orch.EndAudioTurn(); err != nil {
+		t.Fatalf("EndAudioTurn: %v", err)
+	}
+
+	sess := dialer.latestSession()
+	sess.mu.Lock()
+	gotVideos := len(sess.videos)
+	gotAudios := len(sess.audios)
+	gotEnds := sess.audioEnds
+	sess.mu.Unlock()
+	if gotVideos != 1 || gotAudios != 1 || gotEnds != 1 {
+		t.Fatalf("voice upstream mismatch: videos=%d audios=%d ends=%d", gotVideos, gotAudios, gotEnds)
+	}
+
+	pcmOut := []byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}
+	sess.eventsCh <- LiveServerEvent{
+		InputTranscription:  "Open calculator for me",
+		OutputTranscription: "Opening Calculator now.",
+		AudioPCM24k:         pcmOut,
+	}
+
+	userEv := collector.waitForType(t, "voice_user")
+	agentEv := collector.waitForType(t, "voice_agent")
+	audioEv := collector.waitForType(t, "audio_out")
+
+	if userEv.Message != "Open calculator for me" || userEv.TranscriptRole != "user" {
+		t.Fatalf("unexpected voice_user event: %+v", userEv)
+	}
+	if !orch.HasActiveTask() || orch.ActiveTaskSummary() != "Open calculator for me" {
+		t.Fatalf("expected voice input to set active task label, got %q", orch.ActiveTaskSummary())
+	}
+	if agentEv.Message != "Opening Calculator now." || agentEv.TranscriptRole != "agent" {
+		t.Fatalf("unexpected voice_agent event: %+v", agentEv)
+	}
+	if audioEv.AudioPCM24kB64 != base64.StdEncoding.EncodeToString(pcmOut) || audioEv.AudioBytesOut != len(pcmOut) {
+		t.Fatalf("unexpected audio_out event: %+v", audioEv)
+	}
+
+	sess.eventsCh <- LiveServerEvent{Interrupted: true}
+	collector.waitForType(t, "audio_interrupted")
+}
+
+func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.elements[[2]int{640, 400}] = ElementInfo{
+		Found: true,
+		Role:  "AXButton",
+		Title: "Delete Repository",
+	}
+
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Clean up test items"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "hr-1",
+			Name: "click",
+			Args: map[string]any{"x": 500, "y": 500},
+		}},
+	}
+
+	hrEv := collector.waitForType(t, "high_risk")
+	if orch.State() != StateAwaitingApproval {
+		t.Fatalf("State() = %s, want awaiting_approval", orch.State())
+	}
+	if !strings.Contains(hrEv.HighRiskAction, "click! 640 400") || !strings.Contains(hrEv.HighRiskReason, "Delete Repository") {
+		t.Fatalf("unexpected high_risk event: %+v", hrEv)
+	}
+	drv.mu.Lock()
+	if len(drv.chunks) != 0 {
+		t.Fatalf("expected 0 executed chunks before approval, got %d", len(drv.chunks))
+	}
+	drv.captureJPEG = []byte("after-approved-delete")
+	drv.mu.Unlock()
+
+	orch.ApproveHighRisk()
+
+	sess.waitFor(t, "approved tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	drv.mu.Lock()
+	if len(drv.chunks) != 1 || !drv.chunks[0].Approved {
+		t.Fatalf("expected 1 approved chunk, got %+v", drv.chunks)
+	}
+	drv.mu.Unlock()
+	sess.mu.Lock()
+	approvedResp := sess.toolResps[0][0]
+	sess.mu.Unlock()
+	if string(approvedResp.JPEG) != "after-approved-delete" {
+		t.Fatalf("approved response JPEG = %q", string(approvedResp.JPEG))
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "hr-2",
+			Name: "click",
+			Args: map[string]any{"x": 500, "y": 500},
+		}},
+	}
+	collector.waitForCount(t, "high_risk", 2)
+	if orch.State() != StateAwaitingApproval {
+		t.Fatalf("State() = %s, want awaiting_approval on second click", orch.State())
+	}
+
+	orch.RejectHighRisk()
+
+	sess.waitFor(t, "rejected tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+	sess.mu.Lock()
+	rejResp := sess.toolResps[1][0]
+	sess.mu.Unlock()
+	if rejResp.Response["rejected_by_user"] != true {
+		t.Fatalf("expected rejected_by_user=true, got %+v", rejResp.Response)
+	}
+	drv.mu.Lock()
+	totalChunks := len(drv.chunks)
+	drv.mu.Unlock()
+	if totalChunks != 1 {
+		t.Fatalf("rejected action must not execute on driver; chunks=%d", totalChunks)
+	}
+}
+
+func TestMidTaskSteerCancelsInFlightChunkAndAdvancesEpoch(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	var sawCtxCancel atomic.Bool
+	drv.executeHook = func(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		<-ctx.Done()
+		sawCtxCancel.Store(true)
+		return ChunkResult{}, ctx.Err()
+	}
+
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Fill long form"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "slow-1",
+			Name: "click",
+			Args: map[string]any{"x": 250, "y": 250},
+		}},
+	}
+
+	var activeChunkID uint64
+	select {
+	case activeChunkID = <-drv.chunkEnter:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow chunk to start")
+	}
+
+	steered, err := orch.SubmitOrSteer("Switch to Settings tab instead")
+	if err != nil {
+		t.Fatalf("SubmitOrSteer: %v", err)
+	}
+	if !steered {
+		t.Fatal("expected SubmitOrSteer to steer active task")
+	}
+
+	steerEv := collector.waitForType(t, "steered")
+	if steerEv.Message != "Switch to Settings tab instead" || steerEv.FrameEpoch < 3 {
+		t.Fatalf("unexpected steered event: %+v", steerEv)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !sawCtxCancel.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !sawCtxCancel.Load() {
+		t.Fatal("expected in-flight ExecuteChunk context to be cancelled by Steer")
+	}
+
+	drv.mu.Lock()
+	canceled := append([]uint64(nil), drv.canceledChunks...)
+	drv.mu.Unlock()
+	if len(canceled) != 1 || canceled[0] != activeChunkID {
+		t.Fatalf("expected CancelChunk(%d), got %+v", activeChunkID, canceled)
+	}
+
+	sess.waitFor(t, "steer realtime text", func(s *fakeLiveSession) bool { return len(s.texts) == 1 })
+	sess.mu.Lock()
+	gotSteerText := sess.texts[0]
+	gotToolResps := len(sess.toolResps)
+	sess.mu.Unlock()
+	if !strings.Contains(gotSteerText, "[USER STEER / BARGE-IN] Switch to Settings tab instead") {
+		t.Fatalf("unexpected steer text: %q", gotSteerText)
+	}
+	if gotToolResps != 0 {
+		t.Fatalf("cancelled in-flight tool must not send stale tool response; got %d", gotToolResps)
+	}
+}
+
+func TestWarmStartBatchBrakePersistentLedgerPointAtOpenAppAndZoomRuler(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.captureJPEG = []byte("warm-desktop-0")
+	drv.windows = []WindowSummary{
+		{WindowID: 42, AppName: "Notepad", Title: "notes.txt - Notepad", OnVirtualDisplay: false},
+	}
+
+	cfg := DefaultLiveConfig()
+	cfg.WatchFPS = 50.0
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	orch.openSettleDelay = 0
+	defer orch.Close()
+
+	orch.WarmStart()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for (orch.State() != StateWatching || !orch.LiveConnected()) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if orch.State() != StateWatching || !orch.LiveConnected() {
+		t.Fatalf("WarmStart failed to enter StateWatching: state=%s connected=%v", orch.State(), orch.LiveConnected())
+	}
+
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial warm video frame", func(s *fakeLiveSession) bool { return len(s.videos) >= 1 })
+
+	time.Sleep(25 * time.Millisecond)
+	orch.HandleWatchEvent(FrameBundle{
+		Width:  1280,
+		Height: 800,
+		Status: FrameDynamic,
+		PNGs:   [][]byte{[]byte("warm-desktop-prefill-1")},
+	})
+	sess.waitFor(t, "prefill watch video frame", func(s *fakeLiveSession) bool { return len(s.videos) >= 2 })
+
+	drv.mu.Lock()
+	drv.captureJPEG = []byte("submit-fresh-causal-frame")
+	drv.axSnap = AXSnapshot{Items: []AXItem{{Key: "btn", Line: `button "Run" (320,400)`}}}
+	drv.mu.Unlock()
+
+	if err := orch.SubmitInstruction("Audit rows, highlight export, open notepad, and inspect handle"); err != nil {
+		t.Fatalf("SubmitInstruction on warm session: %v", err)
+	}
+	if dialer.count() != 1 {
+		t.Fatalf("expected WarmStart session reuse (1 connect), got %d connects", dialer.count())
+	}
+	sess.waitFor(t, "SendInitialTurn on warm session", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+	sess.mu.Lock()
+	warmInit := sess.initialTurns[0]
+	sess.mu.Unlock()
+	if string(warmInit.JPEG) != "submit-fresh-causal-frame" || !strings.Contains(warmInit.Text, `(250,500)`) {
+		t.Fatalf("SubmitInstruction on warm session missed fresh JPEG or normalized AX: jpeg=%q text=%q", string(warmInit.JPEG), warmInit.Text)
+	}
+
+	drv.mu.Lock()
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: 2,
+			AbortedReason: "diff_threshold_exceeded",
+			LayerUsed:     "CG",
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameDynamic,
+				PNGs:   [][]byte{[]byte("modal-appeared-mid-batch")},
+			},
+		}, nil
+	}
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "b-1",
+			Name: "batch",
+			Args: map[string]any{
+				"think":  "fill fields rapidly on same screen",
+				"ledger": "rows=1..10; flagged=ID-402",
+				"steps": []any{
+					map[string]any{"action": "click", "x": 250, "y": 500},
+					map[string]any{"action": "type_text", "text": "402"},
+					map[string]any{"action": "click", "x": 750, "y": 500},
+				},
+			},
+		}},
+	}
+
+	sess.waitFor(t, "batch tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	drv.mu.Lock()
+	batchReq := drv.chunks[0]
+	drv.executeHook = nil
+	drv.mu.Unlock()
+
+	if batchReq.AbortDiffThreshold != DefaultBatchAbortDiffThreshold || len(batchReq.Actions) != 3 {
+		t.Fatalf("unexpected batch ExecuteChunkRequest: %+v", batchReq)
+	}
+	if batchReq.Actions[0].X != 320 || batchReq.Actions[0].Y != 400 || batchReq.Actions[2].X != 960 || batchReq.Actions[2].Y != 400 {
+		t.Fatalf("batch coordinate normalization mismatch: %+v", batchReq.Actions)
+	}
+
+	sess.mu.Lock()
+	batchResp := sess.toolResps[0][0].Response
+	sess.mu.Unlock()
+	if batchResp["executed_count"] != 2 || batchResp["aborted_reason"] != "diff_threshold_exceeded" {
+		t.Fatalf("batch brake metadata missing: %+v", batchResp)
+	}
+	if batchResp["ledger"] != "rows=1..10; flagged=ID-402" {
+		t.Fatalf("batch ledger missing: %+v", batchResp)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "p-1",
+			Name: "point_at",
+			Args: map[string]any{
+				"x":     250,
+				"y":     750,
+				"label": "Export CSV button",
+			},
+		}},
+	}
+
+	ptEv := collector.waitForType(t, "point_at")
+	if !ptEv.HasCursor || ptEv.CursorX != 320 || ptEv.CursorY != 600 || ptEv.Message != "Export CSV button" {
+		t.Fatalf("unexpected point_at event: %+v", ptEv)
+	}
+	sess.waitFor(t, "point_at response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+	sess.mu.Lock()
+	ptResp := sess.toolResps[1][0].Response
+	sess.mu.Unlock()
+	if ptResp["ledger"] != "rows=1..10; flagged=ID-402" {
+		t.Fatalf("persistent ledger dropped on point_at response: %+v", ptResp)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "o-1",
+			Name: "open_app",
+			Args: map[string]any{"target": "记事本"},
+		}},
+	}
+	sess.waitFor(t, "open_app response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 3 })
+	drv.mu.Lock()
+	moved := append([]uint32(nil), drv.movedWindows...)
+	drv.mu.Unlock()
+	if len(moved) != 1 || moved[0] != 42 {
+		t.Fatalf("expected CJK alias '记事本' to move Notepad window 42, moved=%+v", moved)
+	}
+
+	solidImg := image.NewRGBA(image.Rect(0, 0, 320, 200))
+	bg := color.RGBA{R: 30, G: 30, B: 30, A: 255}
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 320; x++ {
+			solidImg.SetRGBA(x, y, bg)
+		}
+	}
+	var rawZoomBuf bytes.Buffer
+	if err := jpeg.Encode(&rawZoomBuf, solidImg, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("encode test zoom jpeg: %v", err)
+	}
+	drv.mu.Lock()
+	drv.captureJPEG = rawZoomBuf.Bytes()
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "z-1",
+			Name: "zoom",
+			Args: map[string]any{"x1": 200, "y1": 250, "x2": 600, "y2": 750},
+		}},
+	}
+
+	collector.waitForType(t, "zoom")
+	sess.waitFor(t, "zoom tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 4 })
+
+	drv.mu.Lock()
+	gotBox := drv.zoomCaptureBox
+	drv.mu.Unlock()
+	if gotBox == nil || *gotBox != (NormBox{X1: 256, Y1: 200, X2: 768, Y2: 600}) {
+		t.Fatalf("zoom pixel NormBox = %+v, want {256 200 768 600}", gotBox)
+	}
+
+	sess.mu.Lock()
+	zoomToolResp := sess.toolResps[3][0]
+	sess.mu.Unlock()
+	if zoomToolResp.Response["ledger"] != "rows=1..10; flagged=ID-402" {
+		t.Fatalf("persistent ledger dropped on zoom response: %+v", zoomToolResp.Response)
+	}
+	coordSpaceNote, _ := zoomToolResp.Response["note_coord_space"].(string)
+	if !strings.Contains(coordSpaceNote, "[0, 1000]") {
+		t.Fatalf("missing note_coord_space in zoom response: %q", coordSpaceNote)
+	}
+
+	decodedZoom, err := jpeg.Decode(bytes.NewReader(zoomToolResp.JPEG))
+	if err != nil {
+		t.Fatalf("stamped zoom JPEG failed to decode: %v", err)
+	}
+	if decodedZoom.Bounds().Dx() != 320 || decodedZoom.Bounds().Dy() != 200 {
+		t.Fatalf("stamped zoom dimensions = %v, want 320x200", decodedZoom.Bounds())
+	}
+
+	stampedPixels := 0
+	for y := 0; y < 200; y++ {
+		for x := 0; x < 320; x++ {
+			r, g, b, _ := decodedZoom.At(x, y).RGBA()
+			r8, g8, b8 := int(r>>8), int(g>>8), int(b>>8)
+			if r8 > 90 || g8 > 90 || b8 > 90 {
+				stampedPixels++
+			}
+		}
+	}
+	if stampedPixels < 400 {
+		t.Fatalf("expected border, grid ticks, and [0, 1000] digit stamps on zoom image, found only %d bright pixels", stampedPixels)
+	}
+}
+
+func TestLifecycleAskUserHumanTakeoverOpenLaunchAndSilentAudioMetrics(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	orch.openSettleDelay = 0
+	defer orch.Close()
+
+	if orch.LiveMode() != LiveModeSilent || orch.Model() != DefaultLiveModel {
+		t.Fatalf("unexpected defaults: mode=%s model=%s", orch.LiveMode(), orch.Model())
+	}
+	orch.SetModel("gemini-3.8-live")
+	if orch.Model() != "models/gemini-3.8-live" {
+		t.Fatalf("Model() = %q, want models/gemini-3.8-live", orch.Model())
+	}
+
+	steered, err := orch.SubmitOrSteer("Launch Notepad and ask before closing")
+	if err != nil || steered {
+		t.Fatalf("initial SubmitOrSteer: steered=%v err=%v", steered, err)
+	}
+	sess := dialer.latestSession()
+
+	sess.eventsCh <- LiveServerEvent{
+		AudioPCM24k: []byte{1, 2, 3, 4, 5, 6, 7, 8},
+		ToolCalls: []LiveToolCall{{
+			ID:   "launch-1",
+			Name: "open_app",
+			Args: map[string]any{"target": "记事本"},
+		}},
+	}
+	sess.waitFor(t, "open_app launch response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	drv.mu.Lock()
+	launched := append([]string(nil), drv.launchedApps...)
+	moved := append([]uint32(nil), drv.movedWindows...)
+	drv.mu.Unlock()
+	if len(launched) != 1 || len(moved) != 1 || moved[0] != 901 {
+		t.Fatalf("expected LaunchApp + MoveWindowToVirtual(901), launched=%v moved=%v", launched, moved)
+	}
+
+	chunkEvs := collector.waitForCount(t, "chunk_done", 1)
+	if chunkEvs[0].AudioBytesOut != 8 {
+		t.Fatalf("expected AudioBytesOut=8 tracked in silent mode chunk_done, got %d", chunkEvs[0].AudioBytesOut)
+	}
+	collector.mu.Lock()
+	for _, ev := range collector.events {
+		if ev.Type == "audio_out" {
+			collector.mu.Unlock()
+			t.Fatal("LiveModeSilent must not emit audio_out playback events")
+		}
+	}
+	collector.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "ask-1",
+			Name: "ask_user",
+			Args: map[string]any{"question": "Which file name should I save?"},
+		}},
+	}
+	askEv := collector.waitForType(t, "ask")
+	if askEv.TranscriptRole != "agent" || askEv.Message != "Which file name should I save?" {
+		t.Fatalf("unexpected ask event: %+v", askEv)
+	}
+	if orch.State() != StatePaused {
+		t.Fatalf("State() after ask_user = %s, want paused", orch.State())
+	}
+
+	orch.TakeHumanControl()
+	if orch.State() != StateHumanActive {
+		t.Fatalf("State() after TakeHumanControl = %s, want human_active", orch.State())
+	}
+	orch.ResumeFromHuman()
+	if orch.State() != StateThinking {
+		t.Fatalf("State() after ResumeFromHuman with active task = %s, want thinking", orch.State())
+	}
+
+	orch.HandleHumanInterrupt("mouse_down")
+	collector.waitForType(t, "human_interrupt")
+	if orch.State() != StateHumanActive {
+		t.Fatalf("State() after HandleHumanInterrupt = %s, want human_active", orch.State())
+	}
+
+	orch.StopTask()
+	collector.waitForType(t, "stopped")
+	if orch.State() != StateIdle || orch.HasActiveTask() {
+		t.Fatalf("State() after StopTask = %s hasTask=%v", orch.State(), orch.HasActiveTask())
+	}
+
+	orch.SetLiveMode(LiveModeVoice)
+	if orch.LiveMode() != LiveModeVoice {
+		t.Fatalf("LiveMode() = %s, want voice", orch.LiveMode())
+	}
+	if err := orch.StartVoiceStream(); err != nil {
+		t.Fatalf("StartVoiceStream: %v", err)
+	}
+	if orch.State() != StateWatching {
+		t.Fatalf("State() after StartVoiceStream = %s, want watching", orch.State())
+	}
+
+	orch.RecordHumanInput()
+	orch.ClearSession()
+	collector.waitForType(t, "session_cleared")
+	if orch.LiveConnected() || orch.State() != StateIdle {
+		t.Fatalf("after ClearSession: connected=%v state=%s", orch.LiveConnected(), orch.State())
+	}
+}
+
