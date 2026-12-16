@@ -539,6 +539,29 @@ func TestSessionTraceRecorderRollingPruneAndCapture(t *testing.T) {
 		AudioPCM24kB64: "AAAA",
 		AudioBytesOut:  3,
 	})
+	rec.RecordEvent(core.OrchestratorEvent{
+		Type:    "voice_user",
+		Message: "Click the",
+	})
+	rec.RecordEvent(core.OrchestratorEvent{
+		Type:    "voice_user",
+		Message: "Submit button.",
+	})
+	rec.RecordEvent(core.OrchestratorEvent{
+		Type:      "action_parsed",
+		Turn:      1,
+		LatencyMs: 620,
+		Note:      "Clicking Submit",
+	})
+
+	axProvider, ok := wrapped.(core.AXSnapshotProvider)
+	if !ok {
+		t.Fatalf("wrapped driver does not implement core.AXSnapshotProvider")
+	}
+	axSnap, err := axProvider.CaptureAXSnapshot(context.Background())
+	if err != nil || len(axSnap.Items) != 1 {
+		t.Fatalf("wrapped CaptureAXSnapshot unexpected: snap=%+v err=%v", axSnap, err)
+	}
 
 	if _, err := wrapped.Capture(context.Background(), "latest", nil); err != nil {
 		t.Fatalf("wrapped Capture error: %v", err)
@@ -551,7 +574,7 @@ func TestSessionTraceRecorderRollingPruneAndCapture(t *testing.T) {
 	drv.frameJPEG = outJPEG
 	drv.mu.Unlock()
 
-	_, err := wrapped.ExecuteChunk(context.Background(), core.ExecuteChunkRequest{
+	_, err = wrapped.ExecuteChunk(context.Background(), core.ExecuteChunkRequest{
 		ChunkID: 9,
 		Actions: []core.Action{{A: "click", X: 640, Y: 400}},
 	})
@@ -559,14 +582,11 @@ func TestSessionTraceRecorderRollingPruneAndCapture(t *testing.T) {
 		t.Fatalf("wrapped ExecuteChunk error: %v", err)
 	}
 
-	axProvider, ok := wrapped.(core.AXSnapshotProvider)
-	if !ok {
-		t.Fatalf("wrapped driver does not implement core.AXSnapshotProvider")
-	}
-	axSnap, err := axProvider.CaptureAXSnapshot(context.Background())
-	if err != nil || len(axSnap.Items) != 1 {
-		t.Fatalf("wrapped CaptureAXSnapshot unexpected: snap=%+v err=%v", axSnap, err)
-	}
+	rec.RecordEvent(core.OrchestratorEvent{
+		Type:    "done",
+		Turn:    1,
+		Message: "Submitted successfully",
+	})
 
 	rec.Close()
 
@@ -602,12 +622,29 @@ func TestSessionTraceRecorderRollingPruneAndCapture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read events.jsonl: %v", err)
 	}
+	eventsLines := bytes.Split(bytes.TrimSpace(eventsRaw), []byte("\n"))
 	var evEntry traceEventEntry
-	if err := json.Unmarshal(bytes.TrimSpace(eventsRaw), &evEntry); err != nil {
+	if err := json.Unmarshal(eventsLines[0], &evEntry); err != nil {
 		t.Fatalf("unmarshal events.jsonl: %v", err)
 	}
 	if evEntry.Event.AudioPCM24kB64 != "" || evEntry.Event.AudioBytesOut != 3 {
 		t.Fatalf("expected audio base64 stripped and byte count preserved, got %+v", evEntry.Event)
+	}
+
+	transcriptRaw, err := os.ReadFile(filepath.Join(activeDir, "transcript.md"))
+	if err != nil {
+		t.Fatalf("read transcript.md: %v", err)
+	}
+	mdText := string(transcriptRaw)
+	for _, want := range []string{"User (voice)", "Click the Submit button.", "Clicking Submit", "click 640 400", "model=620ms", "Submitted successfully"} {
+		if !strings.Contains(mdText, want) {
+			t.Fatalf("transcript.md missing %q:\n%s", want, mdText)
+		}
+	}
+
+	axRaw, err := os.ReadFile(filepath.Join(activeDir, "turn_0001_ax.txt"))
+	if err != nil || !strings.Contains(string(axRaw), "btn Submit @ 640,400") {
+		t.Fatalf("turn_0001_ax.txt mismatch: got=%q err=%v", string(axRaw), err)
 	}
 
 	traceRaw, err := os.ReadFile(filepath.Join(activeDir, "trace.jsonl"))

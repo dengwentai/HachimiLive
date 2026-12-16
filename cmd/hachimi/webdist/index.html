@@ -74,12 +74,15 @@
         </div>
       </div>
 
-      <section id="transcript-shell" class="transcript-shell" aria-label="Activity transcript" hidden>
-        <div id="transcript-toolbar" class="transcript-toolbar" hidden>
-          <span class="transcript-heading">Activity</span>
-          <button id="transcript-clear-btn" class="transcript-clear-btn" type="button">Clear</button>
+      <section id="active-card" class="active-card" aria-live="polite" hidden>
+        <div id="active-head" class="active-head">
+          <span id="active-tag" class="active-tag">STEP 01</span>
+          <span id="active-text" class="active-text"></span>
+          <span id="active-meta" class="active-meta" hidden></span>
+          <span id="active-chevron" class="active-chevron" hidden>▸</span>
+          <button id="active-dismiss-btn" class="active-dismiss-btn" type="button" aria-label="Dismiss" hidden>×</button>
         </div>
-        <div id="transcript-list" class="transcript-list"></div>
+        <div id="active-details" class="active-details" hidden></div>
       </section>
 
       <div id="command-bar" class="command-bar">
@@ -143,18 +146,6 @@
           hidden
         >
           <span class="stop-glyph"></span>
-        </button>
-
-        <button
-          id="transcript-toggle-btn"
-          class="transcript-toggle-btn"
-          type="button"
-          aria-expanded="false"
-          title="Expand transcript"
-          hidden
-        >
-          <span id="transcript-count" class="transcript-count">0</span>
-          <span id="transcript-chevron" class="transcript-chevron">▴</span>
         </button>
       </div>
     </div>

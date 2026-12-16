@@ -21,8 +21,8 @@ import (
 
 const (
 	appVersion     = "1.0.0-dev"
-	virtualWidth   = 1280
-	virtualHeight  = 800
+	virtualWidth   = 1920
+	virtualHeight  = 1080
 	initTimeoutSec = 12
 )
 
@@ -64,6 +64,7 @@ func main() {
 	if resolvedTraceDir != "" {
 		traceRec = newSessionTraceRecorder(resolvedTraceDir, sessionsRoot)
 		if traceRec != nil {
+			svc.setTraceDir(resolvedTraceDir)
 			log.Printf("session trace enabled: %s", resolvedTraceDir)
 		}
 	}
@@ -140,10 +141,10 @@ func main() {
 	mygo.App.WhenReady(func() {
 		mygo.NewWindow(mygo.WindowOptions{
 			Title:           "HachimiLive",
-			Width:           1280,
-			Height:          800,
-			MinWidth:        800,
-			MinHeight:       500,
+			Width:           1440,
+			Height:          810,
+			MinWidth:        880,
+			MinHeight:       520,
 			BackgroundColor: "#0b0c0e",
 			URL:             "hachimi://app/",
 		})

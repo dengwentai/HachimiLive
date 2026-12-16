@@ -57,6 +57,7 @@ type StatusSnapshot struct {
 	FrameEpoch           uint64             `json:"frame_epoch"`
 	HasActiveTask        bool               `json:"has_active_task"`
 	ActiveTask           string             `json:"active_task,omitempty"`
+	TraceDir             string             `json:"trace_dir,omitempty"`
 	VDD                  VddSnapshot        `json:"vdd"`
 	Error                string             `json:"error,omitempty"`
 }
@@ -76,6 +77,7 @@ type HachimiService struct {
 	vddLastErr      string
 	configErr       string
 	displayErr      string
+	traceDir        string
 	openSettingsFn  func(string) error
 	installVDDFn    func(context.Context) error
 	vddPollInterval time.Duration
@@ -181,6 +183,12 @@ func (s *HachimiService) setDisplayError(err error) {
 	s.mu.Unlock()
 }
 
+func (s *HachimiService) setTraceDir(dir string) {
+	s.mu.Lock()
+	s.traceDir = strings.TrimSpace(dir)
+	s.mu.Unlock()
+}
+
 func (s *HachimiService) maybeWarmStart() {
 	s.mu.RLock()
 	orch := s.orch
@@ -204,6 +212,7 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	vddLastErr := s.vddLastErr
 	configErr := s.configErr
 	displayErr := s.displayErr
+	traceDir := s.traceDir
 	s.mu.RUnlock()
 
 	if liveMode != core.LiveModeVoice && liveMode != core.LiveModeSilent {
@@ -260,6 +269,7 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 		FrameEpoch:           frameEpoch,
 		HasActiveTask:        hasActiveTask,
 		ActiveTask:           activeTask,
+		TraceDir:             traceDir,
 		VDD:                  vddSnap,
 		Error:                combinedErr,
 	}

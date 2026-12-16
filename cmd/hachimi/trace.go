@@ -39,6 +39,7 @@ type traceTurnEntry struct {
 	Actions          []string         `json:"actions,omitempty"`
 	Approved         bool             `json:"approved,omitempty"`
 	ExecutedCount    int              `json:"executed_count,omitempty"`
+	InferLatencyMs   int64            `json:"infer_latency_ms,omitempty"`
 	ExecMs           int64            `json:"exec_ms,omitempty"`
 	LayerUsed        string           `json:"layer_used,omitempty"`
 	FrameStatus      string           `json:"frame_status,omitempty"`
@@ -48,6 +49,7 @@ type traceTurnEntry struct {
 	ElementHit       *traceElementHit `json:"element_hit,omitempty"`
 	InFrame          string           `json:"in_frame,omitempty"`
 	OutFrame         string           `json:"out_frame,omitempty"`
+	AXFile           string           `json:"ax_file,omitempty"`
 	Err              string           `json:"err,omitempty"`
 }
 
@@ -56,19 +58,31 @@ type traceEventEntry struct {
 	Event     core.OrchestratorEvent `json:"event"`
 }
 
+type pendingVoiceTranscript struct {
+	role      string
+	startedAt time.Time
+	text      string
+}
+
 type sessionTraceRecorder struct {
 	mu               sync.Mutex
 	dir              string
 	sessionsDir      string
 	logFile          *os.File
 	eventsFile       *os.File
+	transcriptFile   *os.File
 	dirReady         bool
 	turnSeq          int
 	orchestratorTurn int
 	latestModel      string
 	latestMode       string
+	latestNote       string
+	latestNoteTurn   int
+	latestInferMs    int64
 	lastCapturedJPEG []byte
+	lastAXLines      string
 	pendingHit       *traceElementHit
+	pendingVoice     *pendingVoiceTranscript
 	closed           bool
 }
 
@@ -218,6 +232,97 @@ func (r *sessionTraceRecorder) ensureEventsFileLocked() bool {
 	return true
 }
 
+func (r *sessionTraceRecorder) ensureTranscriptFileLocked() bool {
+	if r.transcriptFile != nil {
+		return true
+	}
+	if !r.ensureDirLocked() {
+		return false
+	}
+	mdPath := filepath.Join(r.dir, "transcript.md")
+	isNew := false
+	if _, err := os.Stat(mdPath); os.IsNotExist(err) {
+		isNew = true
+	}
+	f, err := os.OpenFile(mdPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[hachimi-trace] open %q: %v\n", mdPath, err)
+		return false
+	}
+	r.transcriptFile = f
+	if isNew {
+		model := r.latestModel
+		if model == "" {
+			model = core.DefaultLiveModel
+		}
+		header := fmt.Sprintf("# HachimiLive Session Transcript\n\n- Started: `%s`\n- Model: `%s`\n- Directory: `%s`\n\n",
+			time.Now().Format(time.RFC3339), model, filepath.Base(r.dir))
+		_, _ = r.transcriptFile.WriteString(header)
+	}
+	return true
+}
+
+func (r *sessionTraceRecorder) writeTranscriptBlockLocked(block string) {
+	if block == "" || !r.ensureTranscriptFileLocked() {
+		return
+	}
+	_, _ = r.transcriptFile.WriteString(block)
+}
+
+func mergeStreamingText(prev, next string) string {
+	p := strings.TrimSpace(prev)
+	n := strings.TrimSpace(next)
+	if p == "" {
+		return n
+	}
+	if n == "" {
+		return p
+	}
+	if strings.HasPrefix(n, p) && len(n) >= len(p) {
+		return n
+	}
+	firstRune := rune(n[0])
+	if strings.ContainsRune(".,!?;:%)]}'", firstRune) || strings.HasSuffix(p, "-") || strings.HasSuffix(p, "/") {
+		return p + n
+	}
+	return p + " " + n
+}
+
+func (r *sessionTraceRecorder) flushPendingVoiceLocked() {
+	if r.pendingVoice == nil {
+		return
+	}
+	pv := r.pendingVoice
+	r.pendingVoice = nil
+	clean := strings.TrimSpace(pv.text)
+	if clean == "" {
+		return
+	}
+	label := "AI (voice)"
+	if pv.role == "user" {
+		label = "User (voice)"
+	}
+	r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] %s\n\n%s\n\n",
+		pv.startedAt.Format("15:04:05.000"), label, clean))
+}
+
+func (r *sessionTraceRecorder) appendVoiceChunkLocked(role, chunk string, now time.Time) {
+	clean := strings.TrimSpace(chunk)
+	if clean == "" {
+		return
+	}
+	if r.pendingVoice != nil && r.pendingVoice.role == role {
+		r.pendingVoice.text = mergeStreamingText(r.pendingVoice.text, clean)
+		return
+	}
+	r.flushPendingVoiceLocked()
+	r.pendingVoice = &pendingVoiceTranscript{
+		role:      role,
+		startedAt: now,
+		text:      clean,
+	}
+}
+
 func (r *sessionTraceRecorder) WrapActionDriver(inner core.ActionDriver) core.ActionDriver {
 	if r == nil || inner == nil {
 		return inner
@@ -233,6 +338,7 @@ func (r *sessionTraceRecorder) RecordEvent(ev core.OrchestratorEvent) {
 		return
 	}
 	ev.AudioPCM24kB64 = ""
+	now := time.Now()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,21 +354,85 @@ func (r *sessionTraceRecorder) RecordEvent(ev core.OrchestratorEvent) {
 	if ev.LiveMode != "" {
 		r.latestMode = string(ev.LiveMode)
 	}
-	if !r.ensureEventsFileLocked() {
-		return
+	if ev.LatencyMs > 0 {
+		r.latestInferMs = ev.LatencyMs
 	}
-	rec := traceEventEntry{
-		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-		Event:     ev,
+	if note := strings.TrimSpace(ev.Note); note != "" {
+		r.latestNote = note
+		r.latestNoteTurn = ev.Turn
 	}
-	line, err := json.Marshal(rec)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[hachimi-trace] marshal event %s: %v\n", ev.Type, err)
-		return
+
+	if r.ensureEventsFileLocked() {
+		rec := traceEventEntry{
+			Timestamp: now.UTC().Format(time.RFC3339Nano),
+			Event:     ev,
+		}
+		if line, err := json.Marshal(rec); err == nil {
+			line = append(line, '\n')
+			_, _ = r.eventsFile.Write(line)
+		}
 	}
-	line = append(line, '\n')
-	if _, err := r.eventsFile.Write(line); err != nil {
-		fmt.Fprintf(os.Stderr, "[hachimi-trace] write events.jsonl: %v\n", err)
+
+	ts := now.Format("15:04:05.000")
+	switch strings.ToLower(strings.TrimSpace(ev.Type)) {
+	case "voice_user":
+		r.appendVoiceChunkLocked("user", ev.Message, now)
+	case "voice_agent":
+		r.appendVoiceChunkLocked("agent", ev.Message, now)
+	case "transcript":
+		role := "agent"
+		if strings.EqualFold(ev.TranscriptRole, "user") {
+			role = "user"
+		}
+		r.appendVoiceChunkLocked(role, ev.Message, now)
+	case "turn_complete", "audio_interrupted":
+		r.flushPendingVoiceLocked()
+	case "instruction":
+		r.flushPendingVoiceLocked()
+		if msg := strings.TrimSpace(ev.Message); msg != "" {
+			r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] User\n\n%s\n\n", ts, msg))
+		}
+	case "steered":
+		r.flushPendingVoiceLocked()
+		if msg := strings.TrimSpace(ev.Message); msg != "" {
+			r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] User (steer)\n\n%s\n\n", ts, msg))
+		}
+	case "thought":
+		r.flushPendingVoiceLocked()
+		if msg := strings.TrimSpace(ev.Message); msg != "" {
+			r.latestNote = msg
+			r.latestNoteTurn = ev.Turn
+		}
+	case "point_at":
+		r.flushPendingVoiceLocked()
+		r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Turn %d · Point At\n\n- Target: `(%d, %d)` %s\n\n",
+			ts, ev.Turn, ev.CursorX, ev.CursorY, strings.TrimSpace(ev.Message)))
+	case "high_risk":
+		r.flushPendingVoiceLocked()
+		r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Turn %d · High-Risk Intercept\n\n- Action: `%s`\n- Reason: %s\n\n",
+			ts, ev.Turn, strings.TrimSpace(ev.HighRiskAction), strings.TrimSpace(ev.HighRiskReason)))
+	case "ask":
+		r.flushPendingVoiceLocked()
+		r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Turn %d · Ask User\n\n%s\n\n",
+			ts, ev.Turn, strings.TrimSpace(ev.Message)))
+	case "done":
+		r.flushPendingVoiceLocked()
+		msg := strings.TrimSpace(ev.Message)
+		if msg == "" {
+			msg = "Completed"
+		}
+		r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Turn %d · Done\n\n%s\n\n",
+			ts, ev.Turn, msg))
+	case "stopped":
+		r.flushPendingVoiceLocked()
+		r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Stopped\n\n", ts))
+	case "error":
+		r.flushPendingVoiceLocked()
+		r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Error\n\n`%s`\n\n", ts, strings.TrimSpace(ev.Message)))
+	case "usage":
+		r.flushPendingVoiceLocked()
+		r.writeTranscriptBlockLocked(fmt.Sprintf("- Usage: `prompt=%d cached=%d response=%d`\n\n",
+			ev.PromptTokens, ev.CachedTokens, ev.ResponseTokens))
 	}
 }
 
@@ -275,6 +445,7 @@ func (r *sessionTraceRecorder) Close() {
 	if r.closed {
 		return
 	}
+	r.flushPendingVoiceLocked()
 	if r.pendingHit != nil {
 		r.turnSeq++
 		r.appendTurnLocked(&traceTurnEntry{
@@ -297,6 +468,10 @@ func (r *sessionTraceRecorder) Close() {
 		_ = r.eventsFile.Close()
 		r.eventsFile = nil
 	}
+	if r.transcriptFile != nil {
+		_ = r.transcriptFile.Close()
+		r.transcriptFile = nil
+	}
 }
 
 func (r *sessionTraceRecorder) recordCapture(mode string, zoomBox *core.NormBox, bundle core.FrameBundle, capErr error) {
@@ -317,15 +492,18 @@ func (r *sessionTraceRecorder) recordCapture(mode string, zoomBox *core.NormBox,
 		return
 	}
 
+	r.flushPendingVoiceLocked()
 	r.turnSeq++
 	turn := r.turnSeq
+	now := time.Now()
 	entry := &traceTurnEntry{
-		Timestamp:        time.Now().UTC().Format(time.RFC3339Nano),
+		Timestamp:        now.UTC().Format(time.RFC3339Nano),
 		Turn:             turn,
 		OrchestratorTurn: r.orchestratorTurn,
 		Kind:             "zoom_capture",
 		Model:            r.latestModel,
 		LiveMode:         r.latestMode,
+		InferLatencyMs:   r.latestInferMs,
 		FrameStatus:      string(bundle.Status),
 		ZoomBox:          zoomBox,
 	}
@@ -339,6 +517,12 @@ func (r *sessionTraceRecorder) recordCapture(mode string, zoomBox *core.NormBox,
 		entry.OutFrame = outName
 	}
 	r.appendTurnLocked(entry)
+	boxDesc := ""
+	if zoomBox != nil {
+		boxDesc = fmt.Sprintf("(%d, %d) - (%d, %d)", zoomBox.X1, zoomBox.Y1, zoomBox.X2, zoomBox.Y2)
+	}
+	r.writeTranscriptBlockLocked(fmt.Sprintf("## [%s] Step %04d (Turn %d) · Zoom\n\n- Region: `%s`\n- Frame: `%s`\n\n",
+		now.Format("15:04:05.000"), turn, r.orchestratorTurn, boxDesc, outName))
 	r.mu.Unlock()
 
 	if outName != "" {
@@ -354,6 +538,7 @@ func (r *sessionTraceRecorder) recordExecuteChunk(req core.ExecuteChunkRequest, 
 		r.mu.Unlock()
 		return
 	}
+	r.flushPendingVoiceLocked()
 	r.turnSeq++
 	turn := r.turnSeq
 	inJPEG := r.lastCapturedJPEG
@@ -364,27 +549,43 @@ func (r *sessionTraceRecorder) recordExecuteChunk(req core.ExecuteChunkRequest, 
 	}
 	hit := r.pendingHit
 	r.pendingHit = nil
+	axContent := r.lastAXLines
+	r.lastAXLines = ""
+	inferMs := r.latestInferMs
+	r.latestInferMs = 0
+
+	note := ""
+	if r.latestNote != "" && (r.latestNoteTurn == 0 || r.latestNoteTurn == r.orchestratorTurn) {
+		note = r.latestNote
+		r.latestNote = ""
+	}
 
 	ready := r.ensureDirLocked()
-	var inName, outName string
+	var inName, outName, axName string
 	if ready && len(inJPEG) > 0 {
 		inName = fmt.Sprintf("turn_%04d_in.jpg", turn)
 	}
 	if ready && len(outJPEG) > 0 {
 		outName = fmt.Sprintf("turn_%04d_out.jpg", turn)
 	}
+	if ready && axContent != "" {
+		axName = fmt.Sprintf("turn_%04d_ax.txt", turn)
+	}
 
+	now := time.Now()
+	actions := formatTraceActionLines(req.Actions)
 	entry := &traceTurnEntry{
-		Timestamp:        time.Now().UTC().Format(time.RFC3339Nano),
+		Timestamp:        now.UTC().Format(time.RFC3339Nano),
 		Turn:             turn,
 		OrchestratorTurn: r.orchestratorTurn,
 		ChunkID:          req.ChunkID,
 		Kind:             "execute_chunk",
 		Model:            r.latestModel,
 		LiveMode:         r.latestMode,
-		Actions:          formatTraceActionLines(req.Actions),
+		Actions:          actions,
 		Approved:         req.Approved,
 		ExecutedCount:    res.ExecutedCount,
+		InferLatencyMs:   inferMs,
 		ExecMs:           execMs,
 		LayerUsed:        res.LayerUsed,
 		FrameStatus:      string(res.Frame.Status),
@@ -393,11 +594,40 @@ func (r *sessionTraceRecorder) recordExecuteChunk(req core.ExecuteChunkRequest, 
 		ElementHit:       hit,
 		InFrame:          inName,
 		OutFrame:         outName,
+		AXFile:           axName,
 	}
 	if execErr != nil {
 		entry.Err = execErr.Error()
 	}
 	r.appendTurnLocked(entry)
+
+	var md strings.Builder
+	fmt.Fprintf(&md, "## [%s] Step %04d (Turn %d) · `%s`\n\n",
+		now.Format("15:04:05.000"), turn, r.orchestratorTurn, res.Frame.Status)
+	if note != "" {
+		fmt.Fprintf(&md, "- Thought: %s\n", note)
+	}
+	fmt.Fprintf(&md, "- Actions (%d/%d): `%s`\n", res.ExecutedCount, len(actions), strings.Join(actions, "; "))
+	fmt.Fprintf(&md, "- Timing: `model=%dms exec=%dms layer=%s diff=%.4f`\n",
+		inferMs, execMs, res.LayerUsed, res.Frame.DiffRatio)
+	if hit != nil && hit.Found {
+		fmt.Fprintf(&md, "- Target: `%s` %q @ `(%d, %d)`\n", hit.Role, hit.Title, hit.X, hit.Y)
+	}
+	if inName != "" || outName != "" {
+		fmt.Fprintf(&md, "- Frames: `%s` -> `%s`", inName, outName)
+		if axName != "" {
+			fmt.Fprintf(&md, " (`%s`)", axName)
+		}
+		md.WriteByte('\n')
+	}
+	if res.AbortedReason != "" {
+		fmt.Fprintf(&md, "- Aborted: `%s`\n", res.AbortedReason)
+	}
+	if execErr != nil {
+		fmt.Fprintf(&md, "- Error: `%v`\n", execErr)
+	}
+	md.WriteByte('\n')
+	r.writeTranscriptBlockLocked(md.String())
 	r.mu.Unlock()
 
 	if inName != "" {
@@ -406,6 +636,31 @@ func (r *sessionTraceRecorder) recordExecuteChunk(req core.ExecuteChunkRequest, 
 	if outName != "" {
 		r.writeFrameFile(outName, outJPEG)
 	}
+	if axName != "" {
+		r.writeFrameFile(axName, []byte(axContent))
+	}
+}
+
+func (r *sessionTraceRecorder) recordAXSnapshot(snap core.AXSnapshot) {
+	if r == nil || len(snap.Items) == 0 {
+		return
+	}
+	var b strings.Builder
+	for _, item := range snap.Items {
+		line := strings.TrimSpace(item.Line)
+		if line != "" {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	if b.Len() == 0 {
+		return
+	}
+	r.mu.Lock()
+	if !r.closed {
+		r.lastAXLines = b.String()
+	}
+	r.mu.Unlock()
 }
 
 func (r *sessionTraceRecorder) recordElementHit(x, y int, elem core.ElementInfo, err error) {
@@ -511,7 +766,11 @@ func (d *tracedActionDriver) LaunchApp(ctx context.Context, appName string) (str
 
 func (d *tracedActionDriver) CaptureAXSnapshot(ctx context.Context) (core.AXSnapshot, error) {
 	if p, ok := d.inner.(core.AXSnapshotProvider); ok {
-		return p.CaptureAXSnapshot(ctx)
+		snap, err := p.CaptureAXSnapshot(ctx)
+		if err == nil {
+			d.recorder.recordAXSnapshot(snap)
+		}
+		return snap, err
 	}
 	return core.AXSnapshot{}, errors.New("ax snapshot unsupported")
 }

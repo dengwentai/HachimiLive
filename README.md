@@ -9,7 +9,7 @@ HachimiLive is a full-duplex video-stream and voice Computer Use Agent powered b
 - `internal/driver`: Cross-platform length-prefixed binary wire driver talking to the native OS display sidecar.
 - `sidecar/windows`: Rust virtual display sidecar (IDD virtual display lifecycle, DXGI/GDI capture, Luma-diff multi-frame settle classifier, COM `IUIAutomation` viewport AX snapshot, popup-safe Win32 `SendInput` executor).
 - `sidecar/macos`: Swift virtual display sidecar (`CGVirtualDisplay`, `ScreenCaptureKit`, Luma-diff settle classifier, `ApplicationServices` AX snapshot, background/CG hybrid executor).
-- `cmd/hachimi` & `frontend`: Zero-chrome full-bleed desktop WebView host locked to `models/gemini-4-live`, with default 16kHz voice input, text input switch, independent 24kHz AI speech reply toggle, collapsible 1-line/expandable transcript, and Windows physical cursor fence.
+- `cmd/hachimi` & `frontend`: Zero-chrome 1080p (`4:4:4` Q92) desktop WebView host locked to `models/gemini-4-live`, with default 16kHz voice input, text input switch, independent 24kHz AI speech reply toggle, single active-step HUD card, full on-disk `transcript.md` + frame/AX session recording, and Windows physical cursor fence.
 - `cmd/hachimi-bench` & `bench/closed_loop`: Deterministic closed-loop benchmark suite (Dev, Games, Hard, Frontier, and SHA-256 sealed Holdout slices).
 
 ## Build and test

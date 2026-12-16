@@ -48,6 +48,7 @@ interface StatusSnapshot {
   frame_epoch?: number;
   has_active_task?: boolean;
   active_task?: string;
+  trace_dir?: string;
   vdd?: VddSnapshot;
   error?: string;
 }
@@ -128,17 +129,16 @@ interface HighRiskState {
   reason: string;
 }
 
-type TranscriptEntry =
+type ActiveCardState =
   | {
-      id: number;
       kind: "message";
-      role: "You" | "AI" | "Ask" | "System" | "Error";
+      tag: "YOU" | "AI" | "ASK" | "DONE" | "STOPPED" | "ERROR";
+      variant: "neutral" | "done" | "ask" | "err";
       text: string;
-      updatedAt: number;
       streamingRole?: "user" | "agent";
+      updatedAt: number;
     }
   | {
-      id: number;
       kind: "turn";
       turn: number;
       summary: string;
@@ -155,7 +155,6 @@ type WorkletMessage =
   | { type: "chunk"; pcm: ArrayBuffer; rms: number };
 
 const HIGH_RISK_DURATION_MS = 2500;
-const MAX_TRANSCRIPT_ENTRIES = 120;
 const RING_TTL_MS = 420;
 const POINT_AT_TTL_MS = 3400;
 const MOVE_THROTTLE_MS = 90;
@@ -311,10 +310,14 @@ const el = {
   highRiskReason: document.getElementById("high-risk-reason") as HTMLElement,
   highRiskReject: document.getElementById("high-risk-reject") as HTMLButtonElement,
   highRiskApprove: document.getElementById("high-risk-approve") as HTMLButtonElement,
-  transcriptShell: document.getElementById("transcript-shell") as HTMLElement,
-  transcriptToolbar: document.getElementById("transcript-toolbar") as HTMLElement,
-  transcriptClearBtn: document.getElementById("transcript-clear-btn") as HTMLButtonElement,
-  transcriptList: document.getElementById("transcript-list") as HTMLElement,
+  activeCard: document.getElementById("active-card") as HTMLElement,
+  activeHead: document.getElementById("active-head") as HTMLElement,
+  activeTag: document.getElementById("active-tag") as HTMLElement,
+  activeText: document.getElementById("active-text") as HTMLElement,
+  activeMeta: document.getElementById("active-meta") as HTMLElement,
+  activeChevron: document.getElementById("active-chevron") as HTMLElement,
+  activeDismissBtn: document.getElementById("active-dismiss-btn") as HTMLButtonElement,
+  activeDetails: document.getElementById("active-details") as HTMLElement,
   inputModeBtn: document.getElementById("input-mode-btn") as HTMLButtonElement,
   inputModeIcon: document.getElementById("input-mode-icon") as HTMLElement,
   inputModeLabel: document.getElementById("input-mode-label") as HTMLElement,
@@ -327,9 +330,6 @@ const el = {
   textSendBtn: document.getElementById("text-send-btn") as HTMLButtonElement,
   aiSpeechBtn: document.getElementById("ai-speech-btn") as HTMLButtonElement,
   stopBtn: document.getElementById("stop-btn") as HTMLButtonElement,
-  transcriptToggleBtn: document.getElementById("transcript-toggle-btn") as HTMLButtonElement,
-  transcriptCount: document.getElementById("transcript-count") as HTMLElement,
-  transcriptChevron: document.getElementById("transcript-chevron") as HTMLElement,
 };
 
 const eqBarEls = Array.from(el.voiceEq.querySelectorAll<HTMLElement>(".eq-bar"));
@@ -345,10 +345,9 @@ let displayVirtual = false;
 let hostPlatform = "";
 let vddState: VddSnapshot | null = null;
 let vddDismissed = loadVddDismissed();
-let displayWidth = 1280;
-let displayHeight = 800;
+let logicalWidth = 1920;
+let logicalHeight = 1080;
 let currentFrameEpoch = 0;
-let eventSeq = 0;
 
 let streamLive = false;
 let streamLastSeq = 0;
@@ -378,9 +377,7 @@ let playbackCtx: AudioContext | null = null;
 let nextPlayTime = 0;
 const scheduledSources = new Set<AudioBufferSourceNode>();
 
-let transcriptEntries: TranscriptEntry[] = [];
-let transcriptCollapsed = false;
-let nextEntryId = 1;
+let activeItem: ActiveCardState | null = null;
 const pendingUserMessages: string[] = [];
 
 const rings: ClickRing[] = [];
@@ -564,17 +561,76 @@ function renderCommandBar(): void {
   el.aiSpeechBtn.title = speechOn ? "AI voice reply: On" : "AI voice reply: Off";
 
   el.stopBtn.hidden = !hasActiveTask;
+}
 
-  const hasTranscript = transcriptEntries.length > 0;
-  el.transcriptToggleBtn.hidden = !hasTranscript;
-  if (hasTranscript) {
-    const turnTotal = transcriptEntries.filter((e) => e.kind === "turn").length;
-    el.transcriptCount.textContent = String(turnTotal > 0 ? turnTotal : transcriptEntries.length);
-    el.transcriptChevron.textContent = transcriptCollapsed ? "▴" : "▾";
-    el.transcriptToggleBtn.setAttribute("aria-expanded", String(!transcriptCollapsed));
-    el.transcriptToggleBtn.title = transcriptCollapsed
-      ? "Expand transcript"
-      : "Collapse to latest line";
+function renderActiveCard(): void {
+  if (!activeItem) {
+    el.activeCard.hidden = true;
+    el.activeDetails.hidden = true;
+    el.activeDetails.innerHTML = "";
+    return;
+  }
+
+  el.activeCard.hidden = false;
+
+  if (activeItem.kind === "message") {
+    el.activeHead.classList.remove("active-head--expandable");
+    el.activeTag.className = "active-tag";
+    if (activeItem.variant === "done") el.activeTag.classList.add("active-tag--done");
+    if (activeItem.variant === "ask") el.activeTag.classList.add("active-tag--ask");
+    if (activeItem.variant === "err") el.activeTag.classList.add("active-tag--err");
+    el.activeTag.textContent = activeItem.tag;
+    el.activeText.textContent = activeItem.text;
+    el.activeMeta.hidden = true;
+    el.activeChevron.hidden = true;
+    el.activeDismissBtn.hidden = hasActiveTask;
+    el.activeDetails.hidden = true;
+    el.activeDetails.innerHTML = "";
+    return;
+  }
+
+  const hasDetailLines =
+    Boolean(activeItem.thought) ||
+    activeItem.actions.length > 1 ||
+    Boolean(activeItem.frameStatus);
+
+  el.activeHead.classList.toggle("active-head--expandable", hasDetailLines);
+  el.activeTag.className = "active-tag";
+  el.activeTag.textContent = `STEP ${String(activeItem.turn).padStart(2, "0")}`;
+  el.activeText.textContent = activeItem.summary;
+
+  const lat = formatLatencyBadge(activeItem.latencyMs);
+  el.activeMeta.hidden = !lat;
+  el.activeMeta.textContent = lat;
+
+  el.activeChevron.hidden = !hasDetailLines;
+  el.activeChevron.textContent = activeItem.expanded ? "▾" : "▸";
+  el.activeDismissBtn.hidden = hasActiveTask;
+
+  if (hasDetailLines && activeItem.expanded) {
+    el.activeDetails.innerHTML = "";
+    if (activeItem.thought) {
+      const noteLine = document.createElement("div");
+      noteLine.className = "active-detail-line active-detail-line--muted";
+      noteLine.textContent = activeItem.thought;
+      el.activeDetails.appendChild(noteLine);
+    }
+    for (const act of activeItem.actions) {
+      const actLine = document.createElement("div");
+      actLine.className = "active-detail-line";
+      actLine.textContent = act;
+      el.activeDetails.appendChild(actLine);
+    }
+    if (activeItem.frameStatus) {
+      const statusLine = document.createElement("div");
+      statusLine.className = "active-detail-line active-detail-line--muted";
+      statusLine.textContent = `frame ${activeItem.frameStatus}`;
+      el.activeDetails.appendChild(statusLine);
+    }
+    el.activeDetails.hidden = el.activeDetails.childElementCount === 0;
+  } else {
+    el.activeDetails.hidden = true;
+    el.activeDetails.innerHTML = "";
   }
 }
 
@@ -617,10 +673,20 @@ function renderPermissionsAndVdd(): void {
   }
 }
 
+function syncLogicalDimensions(width: number, height: number): void {
+  if (width > 0 && height > 0) {
+    logicalWidth = width;
+    logicalHeight = height;
+    if (!streamLive) {
+      el.viewportFrame.style.setProperty("--display-aspect", String(logicalWidth / logicalHeight));
+    }
+  }
+}
+
 function applyStatusSnapshot(snap: StatusSnapshot): void {
   const disp = snap.display;
   if (disp && disp.width > 0 && disp.height > 0) {
-    syncDisplayDimensions(disp.width, disp.height);
+    syncLogicalDimensions(disp.width, disp.height);
   }
   if (snap.platform) {
     hostPlatform = snap.platform.toLowerCase();
@@ -658,7 +724,7 @@ function applyStatusSnapshot(snap: StatusSnapshot): void {
 
   renderPermissionsAndVdd();
   renderCommandBar();
-  renderTranscript(false);
+  renderActiveCard();
 
   if (snap.error) {
     showError(snap.error);
@@ -1125,9 +1191,9 @@ function formatSingleAction(raw: string): string {
   if (line === "done") return "Completed";
   if (line === "ask") return "Awaiting confirmation";
   if (line.startsWith("ask ")) return `Ask: ${line.slice(4).trim()}`;
-  if (line.startsWith("type ")) return `Type "${truncateText(line.slice(5), 56)}"`;
+  if (line.startsWith("type ")) return `Type "${truncateText(line.slice(5), 64)}"`;
   if (line.startsWith("key ")) return `Key ${line.slice(4).trim()}`;
-  if (line.startsWith("open ")) return `Open "${truncateText(line.slice(5).trim(), 42)}"`;
+  if (line.startsWith("open ")) return `Open "${truncateText(line.slice(5).trim(), 48)}"`;
   if (line.startsWith("point_at ")) {
     const tokens = line.split(/\s+/);
     const label = tokens.slice(3).join(" ").trim();
@@ -1182,133 +1248,107 @@ function mergeVoiceChunk(prevRaw: string, nextRaw: string): string {
   return `${prev} ${next}`;
 }
 
-function trimTranscriptCap(): void {
-  if (transcriptEntries.length > MAX_TRANSCRIPT_ENTRIES) {
-    transcriptEntries.splice(0, transcriptEntries.length - MAX_TRANSCRIPT_ENTRIES);
-  }
-}
-
-function isNearBottom(): boolean {
-  return (
-    el.transcriptList.scrollHeight - el.transcriptList.scrollTop - el.transcriptList.clientHeight < 44
-  );
-}
-
-function pushMessageEntry(
-  role: "You" | "AI" | "Ask" | "System" | "Error",
+function setActiveMessage(
+  tag: "YOU" | "AI" | "ASK" | "DONE" | "STOPPED" | "ERROR",
+  variant: "neutral" | "done" | "ask" | "err",
   text: string,
   streamingRole?: "user" | "agent"
 ): void {
   const clean = text.trim();
   if (!clean) return;
   const now = performance.now();
-  const stick = isNearBottom();
 
-  if (streamingRole) {
-    const last = transcriptEntries[transcriptEntries.length - 1];
-    if (
-      last &&
-      last.kind === "message" &&
-      last.streamingRole === streamingRole &&
-      now - last.updatedAt < 4500
-    ) {
-      last.text = mergeVoiceChunk(last.text, clean);
-      last.updatedAt = now;
-      if (streamingRole === "user") {
-        liveVoiceCaption = last.text;
-      }
-      renderCommandBar();
-      renderTranscript(stick);
-      return;
+  if (
+    streamingRole &&
+    activeItem &&
+    activeItem.kind === "message" &&
+    activeItem.streamingRole === streamingRole &&
+    now - activeItem.updatedAt < 4500
+  ) {
+    activeItem.text = mergeVoiceChunk(activeItem.text, clean);
+    activeItem.updatedAt = now;
+    if (streamingRole === "user") {
+      liveVoiceCaption = activeItem.text;
     }
+    renderCommandBar();
+    renderActiveCard();
+    return;
   }
 
-  transcriptEntries.push({
-    id: nextEntryId++,
+  activeItem = {
     kind: "message",
-    role,
+    tag,
+    variant,
     text: clean,
-    updatedAt: now,
     streamingRole,
-  });
+    updatedAt: now,
+  };
   if (streamingRole === "user") {
     liveVoiceCaption = clean;
   }
-  trimTranscriptCap();
   renderCommandBar();
-  renderTranscript(true);
+  renderActiveCard();
 }
 
-function closeStreamingBubbles(): void {
-  const last = transcriptEntries[transcriptEntries.length - 1];
-  if (last && last.kind === "message" && last.streamingRole) {
-    delete last.streamingRole;
+function closeStreamingActiveMessage(): void {
+  if (activeItem && activeItem.kind === "message" && activeItem.streamingRole) {
+    delete activeItem.streamingRole;
   }
 }
 
-function ensureTurnEntry(turn: number): Extract<TranscriptEntry, { kind: "turn" }> {
-  const resolvedTurn = turn > 0 ? turn : Math.max(1, transcriptEntries.filter((e) => e.kind === "turn").length);
-  for (let i = transcriptEntries.length - 1; i >= 0; i--) {
-    const entry = transcriptEntries[i];
-    if (entry.kind === "turn" && entry.turn === resolvedTurn) {
-      return entry;
-    }
+function setOrUpdateActiveTurn(ev: OrchestratorEvent): void {
+  const turnNum = ev.turn && ev.turn > 0 ? ev.turn : activeItem && activeItem.kind === "turn" ? activeItem.turn : 1;
+  let current: Extract<ActiveCardState, { kind: "turn" }>;
+
+  if (activeItem && activeItem.kind === "turn" && activeItem.turn === turnNum) {
+    current = activeItem;
+  } else {
+    current = {
+      kind: "turn",
+      turn: turnNum,
+      summary: "Working…",
+      thought: "",
+      actions: [],
+      rawKeys: new Set<string>(),
+      frameStatus: "",
+      latencyMs: 0,
+      expanded: false,
+    };
+    activeItem = current;
   }
-
-  closeStreamingBubbles();
-  const created: Extract<TranscriptEntry, { kind: "turn" }> = {
-    id: nextEntryId++,
-    kind: "turn",
-    turn: resolvedTurn,
-    summary: "Working…",
-    thought: "",
-    actions: [],
-    rawKeys: new Set<string>(),
-    frameStatus: "",
-    latencyMs: 0,
-    expanded: false,
-  };
-  transcriptEntries.push(created);
-  trimTranscriptCap();
-  return created;
-}
-
-function updateTurnFromEvent(ev: OrchestratorEvent): void {
-  const stick = isNearBottom();
-  const entry = ensureTurnEntry(ev.turn || 0);
 
   const note = (ev.note || "").trim();
-  if (note && !entry.thought) {
-    entry.thought = note;
+  if (note && !current.thought) {
+    current.thought = note;
   }
 
   const rawLine = (ev.action_line || "").trim();
   if (rawLine && rawLine !== "done" && !rawLine.startsWith("ask")) {
-    if (!entry.rawKeys.has(rawLine)) {
-      entry.rawKeys.add(rawLine);
+    if (!current.rawKeys.has(rawLine)) {
+      current.rawKeys.add(rawLine);
       const parsed = splitBatchActions(rawLine);
       if (parsed.summary) {
-        entry.summary = parsed.summary;
+        current.summary = parsed.summary;
       }
       for (const d of parsed.details) {
-        if (!entry.actions.includes(d)) {
-          entry.actions.push(d);
+        if (!current.actions.includes(d)) {
+          current.actions.push(d);
         }
       }
     }
-  } else if (entry.summary === "Working…" && entry.thought) {
-    entry.summary = truncateText(entry.thought, 64);
+  } else if (current.summary === "Working…" && current.thought) {
+    current.summary = truncateText(current.thought, 72);
   }
 
   if (typeof ev.latency_ms === "number" && ev.latency_ms > 0) {
-    entry.latencyMs = Math.round(ev.latency_ms);
+    current.latencyMs = Math.round(ev.latency_ms);
   }
   if (ev.frame_status) {
-    entry.frameStatus = ev.frame_status.toUpperCase();
+    current.frameStatus = ev.frame_status.toUpperCase();
   }
 
   renderCommandBar();
-  renderTranscript(stick);
+  renderActiveCard();
 }
 
 function formatLatencyBadge(ms: number): string {
@@ -1317,140 +1357,10 @@ function formatLatencyBadge(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function renderTranscript(scrollToBottom: boolean): void {
-  if (transcriptEntries.length === 0) {
-    el.transcriptShell.hidden = true;
-    el.transcriptToolbar.hidden = true;
-    el.transcriptList.innerHTML = "";
-    return;
-  }
-
-  el.transcriptShell.hidden = false;
-  el.transcriptShell.classList.toggle("transcript-shell--collapsed", transcriptCollapsed);
-  el.transcriptToolbar.hidden = transcriptCollapsed || hasActiveTask;
-
-  const visibleEntries = transcriptCollapsed
-    ? [transcriptEntries[transcriptEntries.length - 1]]
-    : transcriptEntries;
-
-  el.transcriptList.innerHTML = "";
-  for (const entry of visibleEntries) {
-    const row = document.createElement("div");
-    row.className = "t-row";
-
-    if (entry.kind === "message") {
-      const msg = document.createElement("div");
-      msg.className = transcriptCollapsed ? "t-msg t-msg--clickable" : "t-msg";
-
-      const roleSpan = document.createElement("span");
-      roleSpan.className =
-        entry.role === "Error"
-          ? "t-role t-role--err"
-          : entry.role === "Ask"
-            ? "t-role t-role--ask"
-            : "t-role";
-      roleSpan.textContent = entry.role;
-
-      const textSpan = document.createElement("span");
-      textSpan.className = "t-text t-text--wrap";
-      textSpan.textContent = entry.text;
-
-      msg.appendChild(roleSpan);
-      msg.appendChild(textSpan);
-      if (transcriptCollapsed) {
-        msg.title = "Click to expand transcript";
-        msg.addEventListener("click", () => {
-          transcriptCollapsed = false;
-          renderCommandBar();
-          renderTranscript(true);
-        });
-      }
-      row.appendChild(msg);
-    } else {
-      const head = document.createElement("button");
-      head.type = "button";
-      head.className = "t-turn-head";
-
-      const chev = document.createElement("span");
-      chev.className = "t-chevron";
-      chev.textContent = !transcriptCollapsed && entry.expanded ? "▾" : "▸";
-
-      const step = document.createElement("span");
-      step.className = "t-step";
-      step.textContent = String(entry.turn).padStart(2, "0");
-
-      const sum = document.createElement("span");
-      sum.className = "t-summary";
-      sum.textContent = entry.summary;
-
-      const meta = document.createElement("span");
-      meta.className = "t-meta";
-      meta.textContent = formatLatencyBadge(entry.latencyMs);
-
-      head.appendChild(chev);
-      head.appendChild(step);
-      head.appendChild(sum);
-      if (meta.textContent) {
-        head.appendChild(meta);
-      }
-
-      head.addEventListener("click", () => {
-        if (transcriptCollapsed) {
-          transcriptCollapsed = false;
-          entry.expanded = true;
-          renderCommandBar();
-          renderTranscript(true);
-          return;
-        }
-        entry.expanded = !entry.expanded;
-        renderTranscript(false);
-      });
-      row.appendChild(head);
-
-      if (!transcriptCollapsed && entry.expanded) {
-        const details = document.createElement("div");
-        details.className = "t-details";
-
-        if (entry.thought) {
-          const noteEl = document.createElement("div");
-          noteEl.className = "t-detail-line t-detail-line--muted";
-          noteEl.textContent = `note: ${entry.thought}`;
-          details.appendChild(noteEl);
-        }
-        for (const act of entry.actions) {
-          const actEl = document.createElement("div");
-          actEl.className = "t-detail-line";
-          actEl.textContent = act;
-          details.appendChild(actEl);
-        }
-        if (entry.frameStatus || entry.latencyMs > 0) {
-          const footerParts: string[] = [];
-          if (entry.frameStatus) footerParts.push(`frame ${entry.frameStatus}`);
-          if (entry.latencyMs > 0) footerParts.push(`${entry.latencyMs}ms`);
-          const metaEl = document.createElement("div");
-          metaEl.className = "t-detail-line t-detail-line--muted";
-          metaEl.textContent = footerParts.join(" · ");
-          details.appendChild(metaEl);
-        }
-
-        if (details.childElementCount > 0) {
-          row.appendChild(details);
-        }
-      }
-    }
-
-    el.transcriptList.appendChild(row);
-  }
-
-  if (scrollToBottom && !transcriptCollapsed) {
-    el.transcriptList.scrollTop = el.transcriptList.scrollHeight;
-  }
-}
-
 function normalizeCoord(x: number, y: number): { nx: number; ny: number } {
   return {
-    nx: Math.min(Math.max(x / Math.max(displayWidth, 1), 0), 1),
-    ny: Math.min(Math.max(y / Math.max(displayHeight, 1), 0), 1),
+    nx: Math.min(Math.max(x / Math.max(logicalWidth, 1), 0), 1),
+    ny: Math.min(Math.max(y / Math.max(logicalHeight, 1), 0), 1),
   };
 }
 
@@ -1467,8 +1377,8 @@ function mapPointerToNormalized(clientX: number, clientY: number): { nx: number;
 function mapPointerToDisplay(clientX: number, clientY: number): { x: number; y: number } {
   const { nx, ny } = mapPointerToNormalized(clientX, clientY);
   return {
-    x: Math.round(nx * displayWidth),
-    y: Math.round(ny * displayHeight),
+    x: Math.round(nx * logicalWidth),
+    y: Math.round(ny * logicalHeight),
   };
 }
 
@@ -1532,8 +1442,6 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     return;
   }
 
-  eventSeq += 1;
-
   if (ev.live_mode === "silent" || ev.live_mode === "voice") {
     liveMode = ev.live_mode;
   }
@@ -1556,10 +1464,11 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
 
   if (evType === "audio_interrupted") {
     flushAudioPlayback();
-    closeStreamingBubbles();
+    closeStreamingActiveMessage();
     if (ev.state) controlState = ev.state;
     if (typeof ev.has_active_task === "boolean") hasActiveTask = ev.has_active_task;
     renderCommandBar();
+    renderActiveCard();
     return;
   }
 
@@ -1593,23 +1502,23 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
 
   switch (evType) {
     case "voice_user":
-      if (ev.message) pushMessageEntry("You", ev.message, "user");
+      if (ev.message) setActiveMessage("YOU", "neutral", ev.message, "user");
       break;
 
     case "voice_agent":
-      if (ev.message) pushMessageEntry("AI", ev.message, "agent");
+      if (ev.message) setActiveMessage("AI", "neutral", ev.message, "agent");
       break;
 
     case "transcript": {
-      const role = (ev.transcript_role || "").toLowerCase() === "user" ? "user" : "agent";
+      const isUser = (ev.transcript_role || "").toLowerCase() === "user";
       if (ev.message) {
-        pushMessageEntry(role === "user" ? "You" : "AI", ev.message, role);
+        setActiveMessage(isUser ? "YOU" : "AI", "neutral", ev.message, isUser ? "user" : "agent");
       }
       break;
     }
 
     case "turn_complete":
-      closeStreamingBubbles();
+      closeStreamingActiveMessage();
       liveVoiceCaption = "";
       break;
 
@@ -1621,7 +1530,7 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
         if (idx !== -1) {
           pendingUserMessages.splice(idx, 1);
         } else {
-          pushMessageEntry("You", msg);
+          setActiveMessage("YOU", "neutral", msg);
         }
       }
       break;
@@ -1632,7 +1541,7 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
         const label = (ev.message || ev.note || "").trim();
         showPointAtCallout(ev.cursor_x, ev.cursor_y, label);
       }
-      updateTurnFromEvent(ev);
+      setOrUpdateActiveTurn(ev);
       break;
 
     case "thought":
@@ -1641,35 +1550,35 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     case "acting":
     case "zoom":
     case "chunk_done":
-      updateTurnFromEvent(ev);
+      setOrUpdateActiveTurn(ev);
       break;
 
     case "ask": {
-      closeStreamingBubbles();
+      closeStreamingActiveMessage();
       const q = (ev.message || ev.note || "Confirmation required").trim();
-      pushMessageEntry("Ask", q);
+      setActiveMessage("ASK", "ask", q);
       break;
     }
 
     case "done": {
-      closeStreamingBubbles();
+      closeStreamingActiveMessage();
       pointAtCallout = null;
       const summary = (ev.message || "").trim();
-      pushMessageEntry("AI", summary && summary.toLowerCase() !== "done" ? summary : "Task completed.");
+      setActiveMessage("DONE", "done", summary && summary.toLowerCase() !== "done" ? summary : "Task completed.");
       break;
     }
 
     case "stopped":
       flushAudioPlayback();
-      closeStreamingBubbles();
+      closeStreamingActiveMessage();
       pointAtCallout = null;
-      pushMessageEntry("System", "Stopped");
+      setActiveMessage("STOPPED", "neutral", "Task stopped.");
       break;
 
     case "error": {
-      closeStreamingBubbles();
+      closeStreamingActiveMessage();
       const errMsg = (ev.message || "Unexpected error").trim();
-      pushMessageEntry("Error", errMsg);
+      setActiveMessage("ERROR", "err", errMsg);
       break;
     }
 
@@ -1678,29 +1587,28 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
   }
 
   renderCommandBar();
+  renderActiveCard();
 }
 
-function syncDisplayDimensions(width: number, height: number): void {
-  if (width > 0 && height > 0 && (width !== displayWidth || height !== displayHeight)) {
-    displayWidth = width;
-    displayHeight = height;
-    el.viewportFrame.style.setProperty("--display-aspect", String(displayWidth / displayHeight));
+function drawPreviewSource(source: CanvasImageSource, width: number, height: number): void {
+  const ctx = el.viewportCanvas.getContext("2d", { alpha: false });
+  if (!ctx || width <= 0 || height <= 0) return;
+
+  el.viewportFrame.style.setProperty("--display-aspect", String(width / height));
+  if (el.viewportCanvas.width !== width || el.viewportCanvas.height !== height) {
+    el.viewportCanvas.width = width;
+    el.viewportCanvas.height = height;
   }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(source, 0, 0, width, height);
 }
 
 async function renderFrameBlob(blob: Blob): Promise<void> {
-  const ctx = el.viewportCanvas.getContext("2d");
-  if (!ctx) return;
-
   if (typeof createImageBitmap === "function") {
     const bitmap = await createImageBitmap(blob);
     try {
-      syncDisplayDimensions(bitmap.width, bitmap.height);
-      if (el.viewportCanvas.width !== bitmap.width || el.viewportCanvas.height !== bitmap.height) {
-        el.viewportCanvas.width = bitmap.width;
-        el.viewportCanvas.height = bitmap.height;
-      }
-      ctx.drawImage(bitmap, 0, 0);
+      drawPreviewSource(bitmap, bitmap.width, bitmap.height);
     } finally {
       bitmap.close();
     }
@@ -1717,14 +1625,7 @@ async function renderFrameBlob(blob: Blob): Promise<void> {
     });
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
-    if (w > 0 && h > 0) {
-      syncDisplayDimensions(w, h);
-      if (el.viewportCanvas.width !== w || el.viewportCanvas.height !== h) {
-        el.viewportCanvas.width = w;
-        el.viewportCanvas.height = h;
-      }
-      ctx.drawImage(img, 0, 0);
-    }
+    drawPreviewSource(img, w, h);
   } finally {
     URL.revokeObjectURL(objectURL);
   }
@@ -2297,20 +2198,22 @@ function setupControls(): void {
     }
   });
 
-  el.transcriptToggleBtn.addEventListener("click", () => {
-    transcriptCollapsed = !transcriptCollapsed;
-    renderCommandBar();
-    renderTranscript(!transcriptCollapsed);
+  el.activeHead.addEventListener("click", (e) => {
+    if ((e.target as HTMLElement | null)?.closest("#active-dismiss-btn")) return;
+    if (!activeItem || activeItem.kind !== "turn") return;
+    const hasDetailLines =
+      Boolean(activeItem.thought) ||
+      activeItem.actions.length > 1 ||
+      Boolean(activeItem.frameStatus);
+    if (!hasDetailLines) return;
+    activeItem.expanded = !activeItem.expanded;
+    renderActiveCard();
   });
 
-  el.transcriptClearBtn.addEventListener("click", () => {
-    transcriptEntries = [];
-    transcriptCollapsed = false;
-    renderCommandBar();
-    renderTranscript(false);
-    if (!hasActiveTask && window.mygo) {
-      void rpc("ClearSession").catch(() => {});
-    }
+  el.activeDismissBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    activeItem = null;
+    renderActiveCard();
   });
 
   el.textInput.addEventListener("input", () => {
@@ -2347,7 +2250,7 @@ function setupControls(): void {
     el.textInput.value = "";
     el.textSendBtn.hidden = true;
     pendingUserMessages.push(text);
-    pushMessageEntry("You", text);
+    setActiveMessage("YOU", "neutral", text);
     try {
       await rpc("SubmitOrSteer", text);
     } catch (err) {
@@ -2487,11 +2390,10 @@ function setupControls(): void {
         }
         return;
       }
-      if (!transcriptCollapsed && transcriptEntries.length > 0 && document.activeElement !== el.textInput) {
+      if (activeItem && !hasActiveTask && document.activeElement !== el.textInput) {
         e.preventDefault();
-        transcriptCollapsed = true;
-        renderCommandBar();
-        renderTranscript(false);
+        activeItem = null;
+        renderActiveCard();
       }
     }
   });
@@ -2499,6 +2401,7 @@ function setupControls(): void {
 
 async function boot(): Promise<void> {
   renderCommandBar();
+  renderActiveCard();
   setupStream();
   setupCanvasOverlay();
   setupViewportInput();

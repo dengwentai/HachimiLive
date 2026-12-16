@@ -3,7 +3,7 @@ use crate::classifier::{
 };
 use crate::display::DisplayTarget;
 use crate::wire::ZoomBox;
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -26,9 +26,11 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 
-pub const PREVIEW_JPEG_QUALITY: u8 = 65;
-pub const AGENT_JPEG_QUALITY: u8 = 55;
-pub const PREVIEW_MIN_INTERVAL_MS: i64 = 20;
+pub const PREVIEW_JPEG_QUALITY: u8 = 92;
+pub const AGENT_JPEG_QUALITY: u8 = 68;
+pub const PREVIEW_MIN_INTERVAL_MS: i64 = 25;
+pub const MAX_PREVIEW_WIDTH: usize = 2560;
+pub const MAX_PREVIEW_HEIGHT: usize = 1600;
 pub const MAX_ZOOM_WIDTH: usize = 2560;
 pub const MAX_ZOOM_HEIGHT: usize = 1600;
 
@@ -43,6 +45,7 @@ pub type PreviewCallback = Arc<dyn Fn(Vec<u8>, i32, i32, u64) + Send + Sync>;
 
 pub struct FrameStream {
     ring: Arc<Mutex<FrameRing<CapturedFrame>>>,
+    latest_preview: Arc<Mutex<Option<CapturedFrame>>>,
     seq: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -54,6 +57,7 @@ impl FrameStream {
     pub fn new() -> Self {
         Self {
             ring: Arc::new(Mutex::new(FrameRing::new(RING_MAX_CAPACITY, RING_MAX_AGE_MS))),
+            latest_preview: Arc::new(Mutex::new(None)),
             seq: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
@@ -77,6 +81,7 @@ impl FrameStream {
         self.running.store(true, Ordering::SeqCst);
 
         let ring = Arc::clone(&self.ring);
+        let latest_preview = Arc::clone(&self.latest_preview);
         let seq = Arc::clone(&self.seq);
         let running = Arc::clone(&self.running);
         let preview_cb = self.preview_cb.lock().ok().and_then(|g| g.clone());
@@ -84,7 +89,7 @@ impl FrameStream {
         let handle = thread::Builder::new()
             .name("hachimi.capture".to_string())
             .spawn(move || {
-                capture_loop(target, ring, seq, running, preview_cb);
+                capture_loop(target, ring, latest_preview, seq, running, preview_cb);
             })
             .expect("spawn capture thread");
 
@@ -136,18 +141,28 @@ impl FrameStream {
     }
 
     pub fn emit_preview_snapshot(&self) {
-        let Some(frame) = self.latest() else {
+        let Some(latest_rf) = self.latest() else {
             return;
         };
+        let preview_frame = self
+            .latest_preview
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| latest_rf.payload.clone());
         let cb = self.preview_cb.lock().ok().and_then(|g| g.clone());
         if let Some(cb) = cb {
-            if let Ok(jpeg) = encode_bgra_jpeg(
-                &frame.payload.bgra,
-                frame.payload.width,
-                frame.payload.height,
-                PREVIEW_JPEG_QUALITY,
+            if let Ok(jpeg) = encode_bgra_preview_jpeg(
+                &preview_frame.bgra,
+                preview_frame.width,
+                preview_frame.height,
             ) {
-                cb(jpeg, frame.width, frame.height, frame.seq);
+                cb(
+                    jpeg,
+                    preview_frame.width as i32,
+                    preview_frame.height as i32,
+                    latest_rf.seq,
+                );
             }
         }
     }
@@ -167,8 +182,12 @@ impl FrameStream {
             .and_then(|g| g.clone())
             .ok_or_else(|| "display not initialized".to_string())?;
 
+        let raw = capture_gdi(&target)?;
+        if let Ok(mut guard) = self.latest_preview.lock() {
+            *guard = Some(cap_preview_frame(&raw));
+        }
         let captured = scale_if_needed(
-            capture_gdi(&target)?,
+            raw,
             target.logical_width as usize,
             target.logical_height as usize,
         );
@@ -186,6 +205,7 @@ impl Drop for FrameStream {
 fn capture_loop(
     target: DisplayTarget,
     ring: Arc<Mutex<FrameRing<CapturedFrame>>>,
+    latest_preview: Arc<Mutex<Option<CapturedFrame>>>,
     seq: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     preview_cb: Option<PreviewCallback>,
@@ -213,10 +233,13 @@ fn capture_loop(
     let lw = target.logical_width as usize;
     let lh = target.logical_height as usize;
 
-    // Grab an immediate initial snapshot so preview and capture never wait on a static desktop.
     if let Ok(initial) = capture_gdi(&target) {
+        let preview_src = cap_preview_frame(&initial);
+        if let Ok(mut guard) = latest_preview.lock() {
+            *guard = Some(preview_src.clone());
+        }
         let rf = push_captured(&ring, &seq, scale_if_needed(initial, lw, lh));
-        maybe_emit_preview(&preview_cb, &rf, &mut 0);
+        maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut 0);
     }
 
     let mut last_preview_ms: i64 = 0;
@@ -226,8 +249,12 @@ fn capture_loop(
         if let Some(cap) = dxgi.as_mut() {
             match cap.acquire_frame(33) {
                 Ok(Some(captured)) => {
+                    let preview_src = cap_preview_frame(&captured);
+                    if let Ok(mut guard) = latest_preview.lock() {
+                        *guard = Some(preview_src.clone());
+                    }
                     let rf = push_captured(&ring, &seq, scale_if_needed(captured, lw, lh));
-                    maybe_emit_preview(&preview_cb, &rf, &mut last_preview_ms);
+                    maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut last_preview_ms);
                 }
                 Ok(None) => {
                     push_heartbeat_if_needed(&ring, &seq);
@@ -255,8 +282,9 @@ fn capture_loop(
                 }
             }
 
-            if let Ok(captured) = capture_gdi(&target) {
-                let captured = scale_if_needed(captured, lw, lh);
+            if let Ok(raw) = capture_gdi(&target) {
+                let preview_src = cap_preview_frame(&raw);
+                let captured = scale_if_needed(raw, lw, lh);
                 let grid = downsample_bgra(
                     &captured.bgra,
                     captured.width,
@@ -271,7 +299,10 @@ fn capture_loop(
                     .unwrap_or(true);
                 let rf = push_captured_with_grid(&ring, &seq, captured, grid);
                 if changed {
-                    maybe_emit_preview(&preview_cb, &rf, &mut last_preview_ms);
+                    if let Ok(mut guard) = latest_preview.lock() {
+                        *guard = Some(preview_src.clone());
+                    }
+                    maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut last_preview_ms);
                 }
             }
             thread::sleep(Duration::from_millis(33));
@@ -337,7 +368,8 @@ fn push_heartbeat_if_needed(ring: &Arc<Mutex<FrameRing<CapturedFrame>>>, seq: &A
 
 fn maybe_emit_preview(
     cb: &Option<PreviewCallback>,
-    rf: &RingFrame<CapturedFrame>,
+    preview_src: &CapturedFrame,
+    seq: u64,
     last_preview_ms: &mut i64,
 ) {
     let Some(cb) = cb else {
@@ -347,15 +379,25 @@ fn maybe_emit_preview(
     if now - *last_preview_ms < PREVIEW_MIN_INTERVAL_MS {
         return;
     }
-    if let Ok(jpeg) = encode_bgra_jpeg(
-        &rf.payload.bgra,
-        rf.payload.width,
-        rf.payload.height,
-        PREVIEW_JPEG_QUALITY,
+    if let Ok(jpeg) = encode_bgra_preview_jpeg(
+        &preview_src.bgra,
+        preview_src.width,
+        preview_src.height,
     ) {
         *last_preview_ms = now;
-        cb(jpeg, rf.width, rf.height, rf.seq);
+        cb(jpeg, preview_src.width as i32, preview_src.height as i32, seq);
     }
+}
+
+fn cap_preview_frame(frame: &CapturedFrame) -> CapturedFrame {
+    if frame.width <= MAX_PREVIEW_WIDTH && frame.height <= MAX_PREVIEW_HEIGHT {
+        return frame.clone();
+    }
+    let scale = (MAX_PREVIEW_WIDTH as f64 / frame.width.max(1) as f64)
+        .min(MAX_PREVIEW_HEIGHT as f64 / frame.height.max(1) as f64);
+    let dst_w = ((frame.width as f64 * scale).round() as usize).max(1);
+    let dst_h = ((frame.height as f64 * scale).round() as usize).max(1);
+    scale_if_needed(frame.clone(), dst_w, dst_h)
 }
 
 enum DxgiErr {
@@ -579,16 +621,38 @@ fn scale_if_needed(frame: CapturedFrame, dst_w: usize, dst_h: usize) -> Captured
     }
     let src_w = frame.width;
     let src_h = frame.height;
+    let scale_x = src_w as f64 / dst_w as f64;
+    let scale_y = src_h as f64 / dst_h as f64;
     let mut out = vec![0u8; dst_w * dst_h * 4];
     for dy in 0..dst_h {
-        let sy = (dy * src_h / dst_h).min(src_h - 1);
-        let src_row = sy * src_w;
+        let fy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f64);
+        let y0 = fy as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let wy = ((fy - y0 as f64) * 256.0) as u32;
+        let iwy = 256 - wy;
+        let row0 = y0 * src_w;
+        let row1 = y1 * src_w;
         let dst_row = dy * dst_w;
+
         for dx in 0..dst_w {
-            let sx = (dx * src_w / dst_w).min(src_w - 1);
-            let s = (src_row + sx) * 4;
+            let fx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f64);
+            let x0 = fx as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = ((fx - x0 as f64) * 256.0) as u32;
+            let iwx = 256 - wx;
+
+            let p00 = (row0 + x0) * 4;
+            let p10 = (row0 + x1) * 4;
+            let p01 = (row1 + x0) * 4;
+            let p11 = (row1 + x1) * 4;
             let d = (dst_row + dx) * 4;
-            out[d..d + 4].copy_from_slice(&frame.bgra[s..s + 4]);
+
+            for c in 0..3 {
+                let top = frame.bgra[p00 + c] as u32 * iwx + frame.bgra[p10 + c] as u32 * wx;
+                let bot = frame.bgra[p01 + c] as u32 * iwx + frame.bgra[p11 + c] as u32 * wx;
+                out[d + c] = ((top * iwy + bot * wy + 32768) >> 16) as u8;
+            }
+            out[d + 3] = 255;
         }
     }
     CapturedFrame {
@@ -596,6 +660,23 @@ fn scale_if_needed(frame: CapturedFrame, dst_w: usize, dst_h: usize) -> Captured
         height: dst_h,
         bgra: Arc::new(out),
     }
+}
+
+pub fn encode_bgra_preview_jpeg(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+        return Err("invalid BGRA buffer dimensions".to_string());
+    }
+    let mut out = Vec::with_capacity((width * height) / 4);
+    let mut encoder = Encoder::new(&mut out, PREVIEW_JPEG_QUALITY);
+    encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+    encoder
+        .encode(bgra, width as u16, height as u16, ColorType::Bgra)
+        .map_err(|e| format!("preview jpeg encode: {e}"))?;
+    Ok(out)
 }
 
 pub fn encode_bgra_jpeg(
@@ -713,5 +794,11 @@ mod tests {
         .expect("zoom");
         assert_eq!((zw, zh), (40, 40));
         assert_eq!(zoomed.len(), 40 * 40 * 4);
+
+        let preview = encode_bgra_preview_jpeg(&frame.bgra, w, h).expect("encode 4:4:4 preview");
+        assert!(preview.len() >= jpeg.len());
+        let scaled = scale_if_needed(frame, 32, 20);
+        assert_eq!((scaled.width, scaled.height), (32, 20));
+        assert_eq!(scaled.bgra[0], 128);
     }
 }
