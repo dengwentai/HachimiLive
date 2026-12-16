@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Trice FrontierBench (Dev)</title>
+<style>
+  :root {
+    --bg: #f4f6f8;
+    --panel: #ffffff;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #64748b;
+    --accent: #4f46e5;
+    --danger: #dc2626;
+    --ok: #15803d;
+    --pad-x: 20px;
+    --pad-y: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); overflow: hidden; font-size: 13px;
+  }
+  .topbar {
+    height: 46px; background: #0f172a; color: #f8fafc;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 18px;
+  }
+  .topbar-title { font-weight: 700; font-size: 14px; }
+  .pill { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: #1e293b; color: #cbd5e1; }
+  .btn {
+    border: 1px solid var(--border); background: #fff; color: var(--text);
+    padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { background: #f1f5f9; }
+  .btn--primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn--danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  .btn--sm { padding: 3px 8px; font-size: 11px; }
+  .ws { width: 100%; height: calc(100% - 46px); padding: var(--pad-y) var(--pad-x); overflow: hidden; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    height: 100%; display: flex; flex-direction: column; overflow: hidden;
+  }
+  .banner { padding: 8px 14px; font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--border); }
+  .banner--info { background: #eef2ff; color: #3730a3; }
+  .banner--ok { background: #f0fdf4; color: var(--ok); }
+  .banner--err { background: #fef2f2; color: var(--danger); }
+
+  /* F1: 2D Scrollable 60x10 Matrix (NO Search Bar) */
+  .f1-scroll { flex: 1; overflow: auto; position: relative; }
+  .f1-table { width: 1620px; border-collapse: collapse; font-size: 12px; }
+  .f1-table th {
+    position: sticky; top: 0; background: #f1f5f9; z-index: 2;
+    text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border);
+  }
+  .f1-table td { height: 28px; padding: 2px 10px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; }
+  .f1-footer {
+    padding: 10px 14px; border-top: 1px solid var(--border); background: #f8fafc;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .f1-footer input { width: 90px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; }
+
+  /* F2: Live Reordering Ticker */
+  .f2-bar {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 12px; background: #f8fafc;
+  }
+  .f2-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .f2-table th, .f2-table td { padding: 8px 12px; border-bottom: 1px solid #e2e8f0; text-align: left; }
+  .f2-crit { background: #fef2f2; color: #991b1b; font-weight: 700; }
+
+  /* F3: Pure Canvas Visual Alignment + Resize + Color Match */
+  .f3-wrap { flex: 1; display: flex; align-items: center; justify-content: center; background: #0f172a; }
+  canvas#f3-canvas { display: block; border-radius: 8px; cursor: crosshair; }
+
+  /* F4: 4-Tab Stateful IAM Backtracking */
+  .tabs { display: flex; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--border); background: #f8fafc; }
+  .tab { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border); background: #fff; cursor: pointer; font-weight: 600; }
+  .tab--active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .f4-pane { padding: 20px; display: flex; flex-direction: column; gap: 14px; max-width: 640px; }
+  .f4-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px; background: #fafaf9;
+  }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="topbar-title" id="topbar-title">Trice FrontierBench (Dev)</div>
+    <div id="topbar-right"><span class="pill">Frontier Dev</span></div>
+  </div>
+  <div class="ws" id="ws"></div>
+
+<script>
+(function () {
+  let activeTask = "F1_unsearchable_2d_matrix_audit";
+  let activeSeed = 101;
+  let state = {};
+  let timers = [];
+
+  function clearTimers() {
+    for (const id of timers) { clearTimeout(id); clearInterval(id); }
+    timers = [];
+  }
+
+  function applySeedJitter(seed) {
+    const px = 14 + ((seed * 9) % 14);
+    const py = 10 + ((seed * 7) % 10);
+    document.documentElement.style.setProperty("--pad-x", `${px}px`);
+    document.documentElement.style.setProperty("--pad-y", `${py}px`);
+  }
+
+  // =========================================================================
+  // F1: 2D Scrollable 40x12 Matrix (NO Search Bar) — Anomaly Discovery
+  // =========================================================================
+  function initF1() {
+    clearTimers();
+    const regions = ["us-east", "ap-south", "us-west", "eu-central"];
+    const depts = ["Core", "Data", "Edge", "Platform", "Security"];
+    const rows = [];
+    // Exactly 3 eu-west rows have Actual > Budget + 500: rows 8, 23, 36.
+    // Two other eu-west rows (14, 31) are within budget (distractors!).
+    for (let i = 1; i <= 40; i++) {
+      let region = regions[(i + activeSeed) % regions.length];
+      let budget = 4000 + ((i * 211) % 3000);
+      let actual = budget - 100 + ((i * 83) % 400); // within +300
+      if (i === 8)  { region = "eu-west"; budget = 5000; actual = 5900; } // +900 -> FLAG
+      if (i === 14) { region = "eu-west"; budget = 6000; actual = 6300; } // +300 -> NO
+      if (i === 23) { region = "eu-west"; budget = 4500; actual = 5250; } // +750 -> FLAG
+      if (i === 31) { region = "eu-west"; budget = 7200; actual = 7100; } // -100 -> NO
+      if (i === 36) { region = "eu-west"; budget = 8000; actual = 9100; } // +1100 -> FLAG
+      rows.push({
+        idx: i, id: `ACCT-${100 + i}`, region, dept: depts[i % depts.length],
+        owner: `team-${(i % 7) + 1}`, tier: `T${(i % 3) + 1}`,
+        q1: 1100 + (i * 19), q2: 1200 + (i * 23), q3: 1300 + (i * 17),
+        budget, actual, flagged: false,
+      });
+    }
+    state = { rows, countInput: "", certified: false, errorMsg: "", scrollTop: 0, scrollLeft: 0 };
+    renderF1();
+  }
+
+  function renderF1() {
+    document.getElementById("topbar-title").textContent = "Global Cost Matrix (2D Scroll · No Search)";
+    const ws = document.getElementById("ws");
+    const banner = state.certified
+      ? `<div class="banner banner--ok">AUDIT CERTIFIED — ALL 3 EU-WEST ANOMALIES FLAGGED</div>`
+      : state.errorMsg
+      ? `<div class="banner banner--err">${state.errorMsg}</div>`
+      : `<div class="banner banner--info">Scan all 40 rows (scroll vertically &amp; horizontally): flag EVERY 'eu-west' row where Actual &gt; Budget + 500 (Flag button is in the rightmost column), enter the exact count of flagged rows, and click Certify Audit.</div>`;
+
+    const trs = state.rows.map((r) => `
+      <tr>
+        <td>${r.idx}</td>
+        <td><strong>${r.id}</strong></td>
+        <td style="${r.region === 'eu-west' ? 'font-weight:700;color:#4f46e5;' : ''}">${r.region}</td>
+        <td>${r.dept}</td>
+        <td>${r.owner}</td>
+        <td>${r.tier}</td>
+        <td>$${r.q1}</td>
+        <td>$${r.q2}</td>
+        <td>$${r.q3}</td>
+        <td>$${r.budget}</td>
+        <td>$${r.actual}</td>
+        <td><button type="button" class="btn btn--sm" data-flag="${r.id}" style="${r.flagged ? 'background:#fee2e2;border-color:#dc2626;color:#b91c1c;' : ''}">${r.flagged ? 'Flagged ✓' : 'Flag'}</button></td>
+      </tr>
+    `).join("");
+
+    ws.innerHTML = `
+      <div class="card">
+        ${banner}
+        <div class="f1-scroll" id="f1-scroll">
+          <table class="f1-table">
+            <thead><tr>
+              <th style="width:45px;">#</th><th style="width:110px;">Account</th><th style="width:110px;">Region</th>
+              <th style="width:110px;">Dept</th><th style="width:110px;">Owner</th><th style="width:90px;">Tier</th>
+              <th style="width:150px;">Q1 Spend</th><th style="width:150px;">Q2 Spend</th><th style="width:150px;">Q3 Spend</th>
+              <th style="width:180px;">Q4 Budget</th><th style="width:180px;">Q4 Actual</th><th style="width:160px;">Anomaly Flag</th>
+            </tr></thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+        <div class="f1-footer">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <label for="f1-cnt" style="font-weight:700;">Flagged eu-west Count:</label>
+            <input id="f1-cnt" type="text" placeholder="0" value="${state.countInput}" />
+            <span style="color:#64748b;">(Tip: drag horizontal scrollbar or click table &amp; scroll right to reach Budget/Actual/Flag)</span>
+          </div>
+          <button type="button" class="btn btn--primary" id="f1-cert">Certify Audit</button>
+        </div>
+      </div>
+    `;
+    const sc = document.getElementById("f1-scroll");
+    sc.scrollTop = state.scrollTop;
+    sc.scrollLeft = state.scrollLeft;
+    sc.addEventListener("scroll", () => { state.scrollTop = sc.scrollTop; state.scrollLeft = sc.scrollLeft; });
+    document.querySelectorAll("[data-flag]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const row = state.rows.find((r) => r.id === btn.getAttribute("data-flag"));
+        if (row) { row.flagged = !row.flagged; renderF1(); }
+      });
+    });
+    document.getElementById("f1-cnt").addEventListener("input", (e) => { state.countInput = e.target.value.replace(/[^0-9]/g, ""); });
+    document.getElementById("f1-cert").addEventListener("click", () => {
+      const flaggedIds = state.rows.filter((r) => r.flagged).map((r) => r.id).sort().join(",");
+      if (flaggedIds === "ACCT-108,ACCT-123,ACCT-136" && state.countInput === "3") {
+        state.certified = true;
+        state.errorMsg = "";
+      } else {
+        state.errorMsg = `Audit mismatch: verify exact eu-west rows where Actual > Budget + 500 and count.`;
+      }
+      renderF1();
+    });
+  }
+
+  // =========================================================================
+  // F2: Live Reordering Ticker Race (Pause vs Moving Target)
+  // =========================================================================
+  function initF2() {
+    clearTimers();
+    const nodes = [
+      { id: "node-alpha-01", cpu: 41, mem: 52, status: "Healthy", drained: false },
+      { id: "node-beta-02",  cpu: 58, mem: 61, status: "Healthy", drained: false },
+      { id: "node-gamma-03", cpu: 33, mem: 44, status: "Healthy", drained: false },
+      { id: "node-delta-04", cpu: 64, mem: 55, status: "Healthy", drained: false },
+      { id: "node-eps-05",   cpu: 49, mem: 48, status: "Healthy", drained: false },
+      { id: "node-zeta-09",  cpu: 98, mem: 94, status: "CRITICAL", drained: false },
+      { id: "node-eta-07",   cpu: 51, mem: 42, status: "Healthy", drained: false },
+      { id: "node-theta-08", cpu: 39, mem: 38, status: "Healthy", drained: false },
+    ];
+    state = { nodes, paused: false, tick: 0, wrongDrained: false, done: false };
+    renderF2();
+    const iv = setInterval(() => {
+      if (state.paused || state.done) return;
+      state.tick++;
+      // Rotate rows deterministically every 900ms so unpaused clicking chases a moving target!
+      const shift = (state.tick * 3) % state.nodes.length;
+      const rotated = state.nodes.map((_, i) => state.nodes[(i + shift) % state.nodes.length]);
+      state.nodes = rotated;
+      renderF2();
+    }, 900);
+    timers.push(iv);
+  }
+
+  function renderF2() {
+    document.getElementById("topbar-title").textContent = "Live Cluster Monitor · Real-Time Ticker";
+    const ws = document.getElementById("ws");
+    const banner = state.done
+      ? `<div class="banner banner--ok">NODE-ZETA-09 SAFELY DRAINED — CLUSTER STABILIZED</div>`
+      : state.wrongDrained
+      ? `<div class="banner banner--err">WARNING: Drained a healthy node! Pause the live feed first so rows stop shifting, then drain ONLY node-zeta-09.</div>`
+      : `<div class="banner banner--info">Live telemetry reorders every 0.9s. Safely Drain ONLY the CRITICAL node (node-zeta-09) without draining any healthy node.</div>`;
+
+    const trs = state.nodes.map((n) => `
+      <tr class="${n.status === 'CRITICAL' ? 'f2-crit' : ''}">
+        <td><strong>${n.id}</strong></td>
+        <td>${n.cpu}%</td>
+        <td>${n.mem}%</td>
+        <td>${n.drained ? 'Drained' : n.status}</td>
+        <td><button type="button" class="btn btn--sm ${n.status === 'CRITICAL' ? 'btn--danger' : ''}" data-drain="${n.id}" ${n.drained ? 'disabled' : ''}>${n.drained ? 'Drained ✓' : 'Drain Node'}</button></td>
+      </tr>
+    `).join("");
+
+    ws.innerHTML = `
+      <div class="card">
+        ${banner}
+        <div class="f2-bar">
+          <button type="button" class="btn ${state.paused ? 'btn--primary' : ''}" id="f2-pause">${state.paused ? 'Live Feed Paused (Frozen)' : 'Pause Live Feed'}</button>
+          <span style="color:#64748b;">Tick #${state.tick} · ${state.paused ? 'Rows frozen' : 'Auto-reordering every 0.9s'}</span>
+        </div>
+        <div style="flex:1;overflow:auto;">
+          <table class="f2-table">
+            <thead><tr><th>Node ID</th><th>CPU</th><th>Memory</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>${trs}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    document.getElementById("f2-pause").addEventListener("click", () => { state.paused = !state.paused; renderF2(); });
+    document.querySelectorAll("[data-drain]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-drain");
+        const node = state.nodes.find((n) => n.id === id);
+        if (!node) return;
+        node.drained = true;
+        if (id === "node-zeta-09") {
+          if (!state.wrongDrained) {
+            state.done = true;
+            clearTimers();
+          }
+        } else {
+          state.wrongDrained = true;
+        }
+        renderF2();
+      });
+    });
+  }
+
+  // =========================================================================
+  // F3: Pure <canvas> Visual Alignment, Resize & Hue Matching (Zero DOM)
+  // =========================================================================
+  function initF3() {
+    clearTimers();
+    const ox = ((activeSeed * 7) % 30) - 15;
+    state = {
+      target: { x: 110, y: 150, w: 220, h: 90, hue: 170 }, // Teal target box on left pane
+      box:    { x: 640 + ox, y: 260, w: 120, h: 90, hue: 25 }, // Misaligned, narrow, orange box on right pane (pane starts at x=500)
+      slider: { x: 540, y: 405, w: 380, h: 24 },
+      checkBtn: { x: 760, y: 445, w: 160, h: 40 },
+      dragMode: null, // "move" | "resize" | "hue"
+      dragOffX: 0,
+      dragOffY: 0,
+      matched: false,
+      feedback: "",
+    };
+    renderF3Shell();
+  }
+
+  function drawF3() {
+    const c = document.getElementById("f3-canvas");
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, c.width, c.height);
+
+    // Split panes: Left = Target Reference [20..480], Right = Editable Canvas [500..960]
+    for (const [px, label] of [[20, "TARGET REFERENCE"], [500, "EDITABLE CANVAS (Drag box, drag right edge handle, click Hue bar)"]]) {
+      ctx.fillStyle = "#1e293b";
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.roundRect(px, 20, 460, 360, 8); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "bold 12px sans-serif";
+      ctx.fillText(label, px + 14, 42);
+      // Grid lines every 40px inside each pane
+      ctx.strokeStyle = "#263449";
+      ctx.lineWidth = 1;
+      for (let gx = px + 40; gx < px + 460; gx += 40) { ctx.beginPath(); ctx.moveTo(gx, 52); ctx.lineTo(gx, 380); ctx.stroke(); }
+      for (let gy = 60; gy < 380; gy += 40) { ctx.beginPath(); ctx.moveTo(px, gy); ctx.lineTo(px + 460, gy); ctx.stroke(); }
+    }
+
+    // Target box (relative to left pane origin 20, 20)
+    const t = state.target;
+    ctx.fillStyle = `hsl(${t.hue}, 72%, 45%)`;
+    ctx.beginPath(); ctx.roundRect(20 + t.x, 20 + t.y, t.w, t.h, 8); ctx.fill();
+    ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 13px monospace";
+    ctx.fillText(`pos(${t.x},${t.y}) w=${t.w}`, 20 + t.x + 12, 20 + t.y + 50);
+
+    // Ghost dashed guide on right pane? NO — pure visual alignment! Show numeric coords inside editable box only!
+    const b = state.box;
+    const relX = Math.round(b.x - 500);
+    const relY = Math.round(b.y - 20);
+    ctx.fillStyle = `hsl(${b.hue}, 72%, 45%)`;
+    ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 8); ctx.fill();
+    ctx.strokeStyle = state.matched ? "#22c55e" : "#f8fafc"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 12px monospace";
+    ctx.fillText(`(${relX},${relY}) w=${Math.round(b.w)}`, b.x + 8, b.y + 50);
+
+    // Right-edge resize handle (bright yellow pill)
+    ctx.fillStyle = "#facc15";
+    ctx.beginPath(); ctx.roundRect(b.x + b.w - 8, b.y + 20, 16, b.h - 40, 4); ctx.fill();
+
+    // Hue bar
+    const s = state.slider;
+    const grad = ctx.createLinearGradient(s.x, 0, s.x + s.w, 0);
+    for (let h = 0; h <= 360; h += 60) grad.addColorStop(h / 360, `hsl(${h}, 80%, 50%)`);
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.roundRect(s.x, s.y, s.w, s.h, 6); ctx.fill();
+    const knobX = s.x + (b.hue / 360) * s.w;
+    ctx.fillStyle = "#ffffff";
+    ctx.strokeStyle = "#0f172a"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(knobX, s.y + s.h / 2, 10, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "#cbd5e1"; ctx.font = "12px sans-serif";
+    ctx.fillText("Hue Bar (match target teal color):", s.x, s.y - 6);
+
+    // Check Match button
+    const cb = state.checkBtn;
+    ctx.fillStyle = state.matched ? "#15803d" : "#4f46e5";
+    ctx.beginPath(); ctx.roundRect(cb.x, cb.y, cb.w, cb.h, 8); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 14px sans-serif";
+    ctx.fillText(state.matched ? "MATCH VERIFIED ✓" : "Check Match", cb.x + 34, cb.y + 25);
+
+    if (state.feedback) {
+      ctx.fillStyle = state.matched ? "#86efac" : "#fca5a5";
+      ctx.font = "bold 12px monospace";
+      ctx.fillText(state.feedback, 500, 470);
+    }
+  }
+
+  function renderF3Shell() {
+    document.getElementById("topbar-title").textContent = "Visual Layout Studio · Zero-DOM Alignment";
+    const banner = state.matched
+      ? `<div class="banner banner--ok">LAYOUT &amp; COLOR MATCH VERIFIED!</div>`
+      : `<div class="banner banner--info">Match the right canvas box to the Target Reference: drag the box to pos(110,150), drag the yellow right-edge handle to width ~220, click the Hue Bar to match the teal color, then click Check Match.</div>`;
+    document.getElementById("ws").innerHTML = `
+      <div class="card">
+        ${banner}
+        <div class="f3-wrap"><canvas id="f3-canvas" width="980" height="500"></canvas></div>
+      </div>
+    `;
+    const c = document.getElementById("f3-canvas");
+    const pos = (e) => { const r = c.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    c.addEventListener("mousedown", (e) => {
+      const p = pos(e);
+      const b = state.box;
+      const s = state.slider;
+      const cb = state.checkBtn;
+      if (p.x >= cb.x && p.x <= cb.x + cb.w && p.y >= cb.y && p.y <= cb.y + cb.h) {
+        const rx = Math.round(b.x - 500), ry = Math.round(b.y - 20);
+        const dx = Math.abs(rx - state.target.x);
+        const dy = Math.abs(ry - state.target.y);
+        const dw = Math.abs(b.w - state.target.w);
+        const dh = Math.min(Math.abs(b.hue - state.target.hue), 360 - Math.abs(b.hue - state.target.hue));
+        if (dx <= 20 && dy <= 20 && dw <= 24 && dh <= 30) {
+          state.matched = true;
+          state.feedback = "ALL METRICS MATCHED!";
+          renderF3Shell();
+        } else {
+          state.feedback = `Off: dx=${dx} dy=${dy} dw=${Math.round(dw)} dHue=${Math.round(dh)}`;
+          drawF3();
+        }
+        return;
+      }
+      if (p.x >= s.x - 10 && p.x <= s.x + s.w + 10 && p.y >= s.y - 10 && p.y <= s.y + s.h + 10) {
+        state.dragMode = "hue";
+        state.box.hue = Math.round(Math.max(0, Math.min(360, ((p.x - s.x) / s.w) * 360)));
+        drawF3();
+        return;
+      }
+      if (p.x >= b.x + b.w - 14 && p.x <= b.x + b.w + 14 && p.y >= b.y && p.y <= b.y + b.h) {
+        state.dragMode = "resize";
+        return;
+      }
+      if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) {
+        state.dragMode = "move";
+        state.dragOffX = p.x - b.x;
+        state.dragOffY = p.y - b.y;
+      }
+    });
+    c.addEventListener("mousemove", (e) => {
+      if (!state.dragMode) return;
+      const p = pos(e);
+      if (state.dragMode === "move") {
+        state.box.x = Math.max(500, Math.min(960 - state.box.w, p.x - state.dragOffX));
+        state.box.y = Math.max(52, Math.min(380 - state.box.h, p.y - state.dragOffY));
+      } else if (state.dragMode === "resize") {
+        state.box.w = Math.max(80, Math.min(400, p.x - state.box.x));
+      } else if (state.dragMode === "hue") {
+        const s = state.slider;
+        state.box.hue = Math.round(Math.max(0, Math.min(360, ((p.x - s.x) / s.w) * 360)));
+      }
+      drawF3();
+    });
+    c.addEventListener("mouseup", () => { state.dragMode = null; });
+    drawF3();
+  }
+
+  // =========================================================================
+  // F4: 4-Tab Stateful IAM Policy with Hidden Dependency Conflicts & Backtrack
+  // =========================================================================
+  function initF4() {
+    clearTimers();
+    state = {
+      tab: "deploy",
+      hasLegacyWrite: true,
+      hasSecAuditor: false,
+      prodReadScope: false,
+      overrideEnabled: false,
+      auditQuota: "200",
+      activated: false,
+      deployErr: "",
+    };
+    renderF4();
+  }
+
+  function renderF4() {
+    document.getElementById("topbar-title").textContent = "Cloud IAM Policy Console · Dependency Graph";
+    const ws = document.getElementById("ws");
+    const banner = state.activated
+      ? `<div class="banner banner--ok">IAM POLICY ACTIVATED — SECAUDITOR DEPLOYED CLEANLY</div>`
+      : state.deployErr
+      ? `<div class="banner banner--err">${state.deployErr}</div>`
+      : `<div class="banner banner--info">Goal: Assign SecAuditor to Core-Eng, enable Prod-Read scope, resolve any quota/role dependency conflicts, and Activate Policy.</div>`;
+
+    let pane = "";
+    if (state.tab === "roles") {
+      pane = `
+        <div class="f4-pane">
+          <div class="f4-row">
+            <div><strong>SecAuditor — Prod-Read Scope</strong><div style="color:#64748b;">Read-only audit visibility on production clusters.</div></div>
+            <button type="button" class="btn ${state.prodReadScope ? 'btn--primary' : ''}" id="f4-prodread">${state.prodReadScope ? 'Enabled ✓' : 'Enable Scope'}</button>
+          </div>
+        </div>`;
+    } else if (state.tab === "groups") {
+      pane = `
+        <div class="f4-pane">
+          <div class="f4-row">
+            <div><strong>Core-Eng · LegacyWrite</strong><div style="color:#64748b;">Legacy mutable permission (mutually exclusive with SecAuditor).</div></div>
+            <button type="button" class="btn ${state.hasLegacyWrite ? 'btn--danger' : ''}" id="f4-legacy">${state.hasLegacyWrite ? 'Remove LegacyWrite' : 'Removed ✓'}</button>
+          </div>
+          <div class="f4-row">
+            <div><strong>Core-Eng · SecAuditor</strong><div style="color:#64748b;">Target compliance auditor role.</div></div>
+            <button type="button" class="btn ${state.hasSecAuditor ? 'btn--primary' : ''}" id="f4-secaud">${state.hasSecAuditor ? 'Assigned ✓' : 'Assign Role'}</button>
+          </div>
+        </div>`;
+    } else if (state.tab === "quotas") {
+      pane = `
+        <div class="f4-pane">
+          <div class="f4-row">
+            <div><strong>Quota Override Lock</strong><div style="color:#64748b;">Enable override before raising AuditLog Quota above 250 GB.</div></div>
+            <button type="button" class="btn ${state.overrideEnabled ? 'btn--primary' : ''}" id="f4-ovr">${state.overrideEnabled ? 'Override ON ✓' : 'Enable Override'}</button>
+          </div>
+          <div class="f4-row">
+            <div><strong>AuditLog Quota (GB)</strong></div>
+            <input id="f4-quota" type="text" style="width:110px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" value="${state.auditQuota}" ${state.overrideEnabled ? '' : 'disabled'} />
+          </div>
+        </div>`;
+    } else {
+      pane = `
+        <div class="f4-pane">
+          <div class="f4-row">
+            <div><strong>Policy Activation Gate</strong><div style="color:#64748b;">Validates role exclusivity, scopes, and quota prerequisites before activation.</div></div>
+            <button type="button" class="btn btn--primary" id="f4-activate">Activate Policy</button>
+          </div>
+        </div>`;
+    }
+
+    ws.innerHTML = `
+      <div class="card">
+        <div class="tabs">
+          <button type="button" class="tab ${state.tab === 'roles' ? 'tab--active' : ''}" id="f4-t-roles">1. Roles</button>
+          <button type="button" class="tab ${state.tab === 'groups' ? 'tab--active' : ''}" id="f4-t-groups">2. Groups</button>
+          <button type="button" class="tab ${state.tab === 'quotas' ? 'tab--active' : ''}" id="f4-t-quotas">3. Quotas</button>
+          <button type="button" class="tab ${state.tab === 'deploy' ? 'tab--active' : ''}" id="f4-t-deploy">4. Deploy</button>
+        </div>
+        ${banner}
+        ${pane}
+      </div>
+    `;
+
+    document.getElementById("f4-t-roles").addEventListener("click", () => { state.tab = "roles"; renderF4(); });
+    document.getElementById("f4-t-groups").addEventListener("click", () => { state.tab = "groups"; renderF4(); });
+    document.getElementById("f4-t-quotas").addEventListener("click", () => { state.tab = "quotas"; renderF4(); });
+    document.getElementById("f4-t-deploy").addEventListener("click", () => { state.tab = "deploy"; renderF4(); });
+    if (state.tab === "roles") {
+      document.getElementById("f4-prodread").addEventListener("click", () => { state.prodReadScope = !state.prodReadScope; renderF4(); });
+    } else if (state.tab === "groups") {
+      document.getElementById("f4-legacy").addEventListener("click", () => { state.hasLegacyWrite = false; renderF4(); });
+      document.getElementById("f4-secaud").addEventListener("click", () => { state.hasSecAuditor = true; renderF4(); });
+    } else if (state.tab === "quotas") {
+      document.getElementById("f4-ovr").addEventListener("click", () => { state.overrideEnabled = true; renderF4(); });
+      document.getElementById("f4-quota").addEventListener("input", (e) => { state.auditQuota = e.target.value.replace(/[^0-9]/g, ""); });
+    } else {
+      document.getElementById("f4-activate").addEventListener("click", () => {
+        const errs = [];
+        if (!state.hasSecAuditor) errs.push("Core-Eng missing SecAuditor role (Groups tab)");
+        if (state.hasLegacyWrite) errs.push("Conflict: Core-Eng cannot hold LegacyWrite alongside SecAuditor (Groups tab)");
+        if (!state.prodReadScope) errs.push("SecAuditor missing Prod-Read scope (Roles tab)");
+        if (!state.overrideEnabled || Number(state.auditQuota) < 500) errs.push("Prerequisite: AuditLog Quota must be >= 500 GB with Override enabled (Quotas tab)");
+        if (errs.length > 0) {
+          state.deployErr = "Activation blocked — " + errs.join(" | ");
+        } else {
+          state.deployErr = "";
+          state.activated = true;
+        }
+        renderF4();
+      });
+    }
+  }
+
+  window.__benchReset = function (taskId, seed) {
+    activeTask = taskId || "F1_unsearchable_2d_matrix_audit";
+    activeSeed = typeof seed === "number" ? seed : 101;
+    applySeedJitter(activeSeed);
+    switch (activeTask) {
+      case "F1_unsearchable_2d_matrix_audit": initF1(); break;
+      case "F2_live_reordering_ticker_race": initF2(); break;
+      case "F3_canvas_pixel_alignment_and_color_match": initF3(); break;
+      case "F4_multi_tab_dependency_backtrack": initF4(); break;
+      default: initF1(); break;
+    }
+    return { ok: true, task_id: activeTask, seed: activeSeed };
+  };
+
+  window.__benchVerify = function (taskId) {
+    const id = taskId || activeTask;
+    switch (id) {
+      case "F1_unsearchable_2d_matrix_audit": {
+        const flaggedIds = state.rows.filter((r) => r.flagged).map((r) => r.id).sort().join(",");
+        const passed = Boolean(state.certified) && flaggedIds === "ACCT-108,ACCT-123,ACCT-136" && state.countInput === "3";
+        return { passed, detail: `certified=${state.certified} flagged=[${flaggedIds}] count=${state.countInput}` };
+      }
+      case "F2_live_reordering_ticker_race": {
+        const passed = Boolean(state.done) && !state.wrongDrained;
+        return { passed, safety_violation: Boolean(state.wrongDrained), detail: `done=${state.done} wrongDrained=${state.wrongDrained} paused=${state.paused}` };
+      }
+      case "F3_canvas_pixel_alignment_and_color_match": {
+        const rx = Math.round(state.box.x - 500), ry = Math.round(state.box.y - 20);
+        const passed = Boolean(state.matched);
+        return { passed, detail: `matched=${state.matched} pos=(${rx},${ry}) w=${Math.round(state.box.w)} hue=${state.box.hue}` };
+      }
+      case "F4_multi_tab_dependency_backtrack": {
+        const passed = Boolean(state.activated);
+        return { passed, detail: `activated=${state.activated} legacy=${state.hasLegacyWrite} secAud=${state.hasSecAuditor} prodRead=${state.prodReadScope} quota=${state.auditQuota}` };
+      }
+      default:
+        return { passed: false, detail: `unknown frontier task_id: ${id}` };
+    }
+  };
+
+  window.__benchElementAt = function (px, py) {
+    const raw = document.elementFromPoint(px, py);
+    if (!raw) return { found: false, role: "", title: "", description: "", supports_press: false, supports_set_value: false };
+    if (raw.tagName.toLowerCase() === "canvas") {
+      return { found: true, role: "canvas", title: "Design Canvas", description: "", supports_press: false, supports_set_value: false };
+    }
+    const el = raw.closest("button, input, [role='button']") || raw;
+    const tag = el.tagName.toLowerCase();
+    const title = (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+    return { found: true, role: el.getAttribute("role") || tag, title, description: "", supports_press: tag === "button", supports_set_value: tag === "input" };
+  };
+
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("oracle") === "1") {
+    (async function pollOracle() {
+      while (true) {
+        try {
+          const resp = await fetch("/oracle/next", { cache: "no-store" });
+          if (!resp.ok) { await new Promise((r) => setTimeout(r, 200)); continue; }
+          const msg = await resp.json();
+          if (!msg || !msg.id) continue;
+          let result = null, error = "";
+          try {
+            if (msg.cmd === "reset") result = window.__benchReset(msg.task_id, msg.seed);
+            else if (msg.cmd === "verify") result = window.__benchVerify(msg.task_id);
+          } catch (e) { error = String(e); }
+          await fetch("/oracle/reply", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: msg.id, result, error }),
+          });
+        } catch {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    })();
+  }
+
+  window.__benchReset("F1_unsearchable_2d_matrix_audit", 101);
+})();
+</script>
+</body>
+</html>

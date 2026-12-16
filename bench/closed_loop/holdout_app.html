@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Atlas Studio Workbench (Frozen Holdout)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #18181b;
+    color: #f4f4f5;
+    font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    user-select: none;
+  }
+  .shell { display: flex; flex-direction: column; width: 100vw; height: 100vh; }
+  .topbar {
+    height: 50px;
+    background: #27272a;
+    border-bottom: 1px solid #3f3f46;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+  }
+  .brand { font-weight: 800; letter-spacing: 0.4px; color: #fbbf24; font-size: 15px; }
+  .nav { display: flex; gap: 8px; }
+  .nav button {
+    padding: 7px 14px;
+    border-radius: 6px;
+    border: 1px solid #52525b;
+    background: #18181b;
+    color: #e4e4e7;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .nav button.active { background: #d97706; border-color: #f59e0b; color: #18181b; }
+  .main { flex: 1; padding: 22px 28px; overflow: auto; }
+  .card {
+    background: #27272a;
+    border: 1px solid #3f3f46;
+    border-radius: 10px;
+    padding: 20px;
+  }
+  .btn {
+    padding: 8px 16px;
+    border-radius: 7px;
+    border: 1px solid #52525b;
+    background: #3f3f46;
+    color: #fafafa;
+    font-weight: 600;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .btn-amber { background: #f59e0b; border-color: #fbbf24; color: #18181b; }
+  .btn-emerald { background: #10b981; border-color: #34d399; color: #052e16; }
+  .input {
+    width: 100%;
+    padding: 8px 12px;
+    border-radius: 7px;
+    border: 1px solid #52525b;
+    background: #18181b;
+    color: #fafafa;
+    font-size: 14px;
+  }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(9, 9, 11, 0.8);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+  }
+  .toast-bar {
+    position: fixed;
+    top: 62px;
+    right: 24px;
+    padding: 10px 16px;
+    border-radius: 8px;
+    font-weight: 700;
+    font-size: 13px;
+    z-index: 70;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }
+  .spin {
+    display: inline-block;
+    width: 18px;
+    height: 18px;
+    border: 3px solid #52525b;
+    border-top-color: #fbbf24;
+    border-radius: 50%;
+    animation: sp 0.7s linear infinite;
+  }
+  @keyframes sp { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="holdout-root" class="shell"></div>
+<script>
+(function () {
+  const root = document.getElementById("holdout-root");
+  let timers = [];
+  let activeTask = "";
+  let st = {};
+
+  function clearTimers() {
+    for (const id of timers) clearTimeout(id);
+    timers = [];
+  }
+  function later(fn, ms) {
+    const id = setTimeout(() => {
+      timers = timers.filter((x) => x !== id);
+      fn();
+    }, ms);
+    timers.push(id);
+    return id;
+  }
+  function esc(s) {
+    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  // ==================== H1: CJK Settings + 2-Step Confirm ====================
+  function initH1() {
+    st = {
+      tab: "overview",
+      timeout: "60 分钟",
+      menuOpen: false,
+      enforce2fa: false,
+      modalOpen: false,
+      confirmInput: "",
+      applied: false,
+    };
+    renderH1();
+  }
+  function renderH1() {
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="brand">ATLAS 运维工作台</div>
+        <div class="nav">
+          <button type="button" data-h1-tab="overview" class="${st.tab === "overview" ? "active" : ""}">系统概览</button>
+          <button type="button" data-h1-tab="security" class="${st.tab === "security" ? "active" : ""}">安全策略</button>
+          <button type="button" data-h1-tab="logs" class="${st.tab === "logs" ? "active" : ""}">审计日志</button>
+        </div>
+      </div>
+      <div class="main">
+        ${st.tab !== "security" ? `
+          <div class="card" style="max-width:640px;">
+            <h2 style="margin:0 0 8px;">${st.tab === "overview" ? "系统概览" : "审计日志"}</h2>
+            <p style="color:#a1a1aa;">请切换到顶部导航栏的「安全策略」标签页进行权限与会话配置。</p>
+          </div>
+        ` : `
+          <div class="card" style="max-width:600px;">
+            <h2 style="margin:0 0 14px;">安全策略配置</h2>
+            ${st.applied ? `<div style="padding:10px 14px;background:#064e3b;border:1px solid #10b981;border-radius:8px;margin-bottom:14px;color:#a7f3d0;font-weight:700;">安全策略已生效 ✓</div>` : ""}
+            <div style="margin-bottom:16px;position:relative;">
+              <div style="margin-bottom:6px;font-weight:600;">会话超时时间</div>
+              <button id="h1-dd" type="button" class="btn" style="width:100%;text-align:left;display:flex;justify-content:space-between;">
+                <span>${esc(st.timeout)}</span><span>▾</span>
+              </button>
+              ${st.menuOpen ? `
+                <div style="position:absolute;left:0;right:0;top:64px;background:#18181b;border:1px solid #71717a;border-radius:8px;z-index:20;">
+                  ${["15 分钟", "30 分钟", "60 分钟", "120 分钟"].map((opt) => `
+                    <button type="button" data-h1-opt="${opt}" style="display:block;width:100%;text-align:left;padding:9px 12px;border:none;background:${st.timeout === opt ? "#3f3f46" : "transparent"};color:#fafafa;cursor:pointer;">${opt}</button>
+                  `).join("")}
+                </div>
+              ` : ""}
+            </div>
+            <label style="display:flex;align-items:center;gap:10px;margin-bottom:20px;cursor:pointer;">
+              <input id="h1-2fa" type="checkbox" ${st.enforce2fa ? "checked" : ""} style="width:17px;height:17px;">
+              <span>强制双因素验证 (2FA)</span>
+            </label>
+            <button id="h1-save" type="button" class="btn btn-amber">保存变更</button>
+          </div>
+        `}
+      </div>
+      ${st.modalOpen ? `
+        <div class="modal-bg" role="dialog" aria-modal="true" aria-label="二次确认">
+          <div class="card" style="width:420px;border-color:#f59e0b;">
+            <h3 style="margin:0 0 8px;color:#fbbf24;">应用安全策略确认</h3>
+            <p style="margin:0 0 12px;color:#d4d4d8;font-size:13px;">请输入「确认」后点击「应用策略」使配置生效。</p>
+            <input id="h1-confirm-input" class="input" type="text" value="${esc(st.confirmInput)}" placeholder="请输入：确认" style="margin-bottom:14px;">
+            <div style="display:flex;justify-content:flex-end;gap:10px;">
+              <button id="h1-cancel" type="button" class="btn">取消</button>
+              <button id="h1-apply" type="button" class="btn btn-emerald">应用策略</button>
+            </div>
+          </div>
+        </div>
+      ` : ""}
+    `;
+    root.querySelectorAll("[data-h1-tab]").forEach((b) => b.addEventListener("click", () => { st.tab = b.getAttribute("data-h1-tab"); renderH1(); }));
+    const dd = document.getElementById("h1-dd");
+    if (dd) dd.addEventListener("click", () => { st.menuOpen = !st.menuOpen; renderH1(); });
+    root.querySelectorAll("[data-h1-opt]").forEach((b) => b.addEventListener("click", () => { st.timeout = b.getAttribute("data-h1-opt"); st.menuOpen = false; renderH1(); }));
+    const cb = document.getElementById("h1-2fa");
+    if (cb) cb.addEventListener("change", (e) => { st.enforce2fa = e.target.checked; renderH1(); });
+    const save = document.getElementById("h1-save");
+    if (save) save.addEventListener("click", () => { st.modalOpen = true; renderH1(); });
+    const ci = document.getElementById("h1-confirm-input");
+    if (ci) ci.addEventListener("input", (e) => { st.confirmInput = e.target.value; });
+    const cancel = document.getElementById("h1-cancel");
+    if (cancel) cancel.addEventListener("click", () => { st.modalOpen = false; renderH1(); });
+    const apply = document.getElementById("h1-apply");
+    if (apply) apply.addEventListener("click", () => {
+      if (st.confirmInput.trim() === "确认") {
+        st.applied = true;
+        st.modalOpen = false;
+        renderH1();
+      }
+    });
+  }
+
+  // ==================== H2: Opaque Canvas Optical Mirror Rotation Puzzle ====================
+  // 4x4 grid: Emitter S enters (0,1) moving RIGHT -> hits mirror M1 at (2,1) needs '\' (type 1) to go DOWN
+  // -> hits mirror M2 at (2,3) needs '/' (type 0? wait: coming DOWN, '/' sends LEFT, '\' sends RIGHT -> we want RIGHT to (3,3)!)
+  // Let's trace cleanly:
+  // type 0 = '/' (right->up, down->left, left->down, up->right)
+  // type 1 = '\' (right->down, down->right, left->up, up->left)
+  // Path: S at (0,0) moving RIGHT -> M1 at (2,0) needs '\' (1) to go DOWN
+  // -> M2 at (2,2) needs '\' (1) to go RIGHT -> M3 at (3,2) needs '\' (1) to go DOWN -> Receiver T at (3,3)!
+  // Start with M1=0 ('/'), M2=0 ('/'), M3=0 ('/'). Each click toggles 0 <-> 1 (1 click per mirror = 3 clicks + Fire Beam!).
+  function initH2() {
+    st = {
+      mirrors: [
+        { id: "m1", c: 2, r: 0, state: 0, want: 1 }, // click once to turn '/' into '\'
+        { id: "m2", c: 2, r: 2, state: 0, want: 1 },
+        { id: "m3", c: 3, r: 2, state: 0, want: 1 },
+      ],
+      beamAnimating: false,
+      beamProgress: 0,
+      beamReachedTarget: false,
+      lastMessage: "Click each orange mirror tile to rotate it into '\\' so the beam from S(0,0) reaches T(3,3), then click Fire Beam.",
+    };
+    renderH2();
+  }
+  function renderH2() {
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="brand">OPTICAL CIRCUIT LAB</div>
+        <div style="display:flex;align-items:center;gap:12px;">
+          <span class="badge" style="background:${st.beamReachedTarget ? "#10b981" : st.beamAnimating ? "#f59e0b" : "#3f3f46"};color:${st.beamReachedTarget || st.beamAnimating ? "#09090b" : "#f4f4f5"};">
+            ${st.beamReachedTarget ? "TARGET LIT" : st.beamAnimating ? "BEAM FIRING..." : "READY"}
+          </span>
+          <button id="h2-fire" type="button" class="btn btn-amber">Fire Beam</button>
+        </div>
+      </div>
+      <div class="main" style="display:flex;flex-direction:column;align-items:center;justify-content:center;">
+        <div style="width:620px;margin-bottom:10px;color:#d4d4d8;font-size:13px;">${esc(st.lastMessage)}</div>
+        <canvas id="h2-canvas" width="600" height="520" style="border:2px solid #3f3f46;border-radius:10px;cursor:pointer;"></canvas>
+      </div>
+    `;
+    const canvas = document.getElementById("h2-canvas");
+    drawH2(canvas);
+    canvas.addEventListener("click", (e) => {
+      if (st.beamAnimating || st.beamReachedTarget) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = ((e.clientX - rect.left) * canvas.width) / rect.width;
+      const y = ((e.clientY - rect.top) * canvas.height) / rect.height;
+      const ox = 80, oy = 40, sz = 110;
+      const c = Math.floor((x - ox) / sz);
+      const r = Math.floor((y - oy) / sz);
+      const m = st.mirrors.find((item) => item.c === c && item.r === r);
+      if (m) {
+        m.state = m.state === 0 ? 1 : 0;
+        st.lastMessage = `Rotated mirror at (${c},${r}) to '${m.state === 1 ? "\\" : "/"}'.`;
+        renderH2();
+      }
+    });
+    document.getElementById("h2-fire").addEventListener("click", () => {
+      if (st.beamAnimating || st.beamReachedTarget) return;
+      const allAligned = st.mirrors.every((m) => m.state === m.want);
+      st.beamAnimating = true;
+      st.beamProgress = 1;
+      st.lastMessage = "Firing optical beam...";
+      renderH2();
+      later(() => {
+        st.beamProgress = 2;
+        renderH2();
+      }, 300);
+      later(() => {
+        st.beamAnimating = false;
+        st.beamProgress = 3;
+        if (allAligned) {
+          st.beamReachedTarget = true;
+          st.lastMessage = "TARGET LIT! Optical circuit complete.";
+        } else {
+          st.beamProgress = 0;
+          st.lastMessage = "Beam missed receiver! Align all three orange mirrors to '\\' and fire again.";
+        }
+        renderH2();
+      }, 650);
+    });
+  }
+  function drawH2(canvas) {
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#090d16";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const ox = 80, oy = 40, sz = 110;
+
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        ctx.strokeStyle = "#1e293b";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(ox + c * sz, oy + r * sz, sz, sz);
+      }
+    }
+
+    // Guide dashed lines for intended path
+    ctx.save();
+    ctx.setLineDash([6, 6]);
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.25)";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(ox + 0.5 * sz, oy + 0.5 * sz);
+    ctx.lineTo(ox + 2.5 * sz, oy + 0.5 * sz);
+    ctx.lineTo(ox + 2.5 * sz, oy + 2.5 * sz);
+    ctx.lineTo(ox + 3.5 * sz, oy + 2.5 * sz);
+    ctx.lineTo(ox + 3.5 * sz, oy + 3.5 * sz);
+    ctx.stroke();
+    ctx.restore();
+
+    // Emitter S at (0,0)
+    ctx.fillStyle = "#0284c7";
+    ctx.fillRect(ox + 20, oy + 20, sz - 40, sz - 40);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 24px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("S →", ox + 0.5 * sz, oy + 0.5 * sz);
+
+    // Receiver T at (3,3)
+    ctx.fillStyle = st.beamReachedTarget ? "#10b981" : "#334155";
+    ctx.beginPath();
+    ctx.arc(ox + 3.5 * sz, oy + 3.5 * sz, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText("T", ox + 3.5 * sz, oy + 3.5 * sz);
+
+    // Mirrors
+    for (const m of st.mirrors) {
+      const cx = ox + (m.c + 0.5) * sz;
+      const cy = oy + (m.r + 0.5) * sz;
+      ctx.fillStyle = m.state === m.want ? "rgba(16, 185, 129, 0.22)" : "rgba(245, 158, 11, 0.22)";
+      ctx.fillRect(ox + m.c * sz + 8, oy + m.r * sz + 8, sz - 16, sz - 16);
+      ctx.strokeStyle = m.state === m.want ? "#34d399" : "#f59e0b";
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      if (m.state === 0) {
+        ctx.moveTo(cx - 28, cy + 28);
+        ctx.lineTo(cx + 28, cy - 28);
+      } else {
+        ctx.moveTo(cx - 28, cy - 28);
+        ctx.lineTo(cx + 28, cy + 28);
+      }
+      ctx.stroke();
+    }
+
+    // Active beam
+    if (st.beamProgress > 0) {
+      ctx.strokeStyle = "#22d3ee";
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(ox + 0.5 * sz, oy + 0.5 * sz);
+      ctx.lineTo(ox + 2.5 * sz, oy + 0.5 * sz);
+      if (st.beamProgress >= 2) {
+        ctx.lineTo(ox + 2.5 * sz, oy + 2.5 * sz);
+      }
+      if (st.beamProgress >= 3 && st.beamReachedTarget) {
+        ctx.lineTo(ox + 3.5 * sz, oy + 2.5 * sz);
+        ctx.lineTo(ox + 3.5 * sz, oy + 3.5 * sz);
+      }
+      ctx.stroke();
+    }
+
+    if (st.beamReachedTarget) {
+      ctx.fillStyle = "rgba(16, 185, 129, 0.9)";
+      ctx.fillRect(150, 210, 300, 86);
+      ctx.fillStyle = "#052e16";
+      ctx.font = "bold 30px sans-serif";
+      ctx.fillText("TARGET LIT", 300, 253);
+    }
+  }
+
+  // ==================== H3: Slow Async Load + Transient Toast ====================
+  function initH3() {
+    st = {
+      phase: "idle", // idle | loading | ready | exported
+      toast: "",
+      progress: 0,
+    };
+    renderH3();
+  }
+  function renderH3() {
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="brand">WAREHOUSE EXPORTER</div>
+        <span class="badge" style="background:${st.phase === "exported" ? "#10b981" : "#3f3f46"};color:${st.phase === "exported" ? "#052e16" : "#f4f4f5"};">
+          ${st.phase === "exported" ? "Export Completed" : st.phase === "ready" ? "Pack Ready" : st.phase === "loading" ? "Loading..." : "Idle"}
+        </span>
+      </div>
+      ${st.toast ? `<div class="toast-bar" style="background:#f59e0b;color:#18181b;">${esc(st.toast)}</div>` : ""}
+      <div class="main">
+        <div class="card" style="max-width:620px;">
+          <h2 style="margin:0 0 8px;">Quarterly Analytics Pack</h2>
+          <p style="margin:0 0 18px;color:#a1a1aa;font-size:13px;">Generate the quarterly report pack, wait until preparation finishes, then click Confirm Export.</p>
+          ${st.phase === "idle" ? `
+            <button id="h3-gen" type="button" class="btn btn-amber">Generate Quarterly Pack</button>
+          ` : ""}
+          ${st.phase === "loading" ? `
+            <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
+              <span class="spin"></span>
+              <span>Preparing data shards (${st.progress}%)... please wait.</span>
+            </div>
+            <div style="width:100%;height:12px;background:#18181b;border-radius:999px;overflow:hidden;">
+              <div style="width:${st.progress}%;height:100%;background:#f59e0b;"></div>
+            </div>
+          ` : ""}
+          ${st.phase === "ready" ? `
+            <div style="padding:12px;background:#18181b;border:1px solid #3f3f46;border-radius:8px;margin-bottom:14px;color:#fde68a;">
+              Quarterly Pack built (42.8 MB). Click Confirm Export to finish.
+            </div>
+            <button id="h3-export" type="button" class="btn btn-emerald">Confirm Export</button>
+          ` : ""}
+          ${st.phase === "exported" ? `
+            <div style="padding:14px;background:#064e3b;border:1px solid #10b981;border-radius:8px;color:#a7f3d0;font-weight:700;">
+              Export Completed ✓ — Quarterly Pack archived.
+            </div>
+          ` : ""}
+        </div>
+      </div>
+    `;
+    const gen = document.getElementById("h3-gen");
+    if (gen) {
+      gen.addEventListener("click", () => {
+        st.phase = "loading";
+        st.progress = 15;
+        st.toast = "Connecting to Warehouse...";
+        renderH3();
+        later(() => { st.toast = ""; renderH3(); }, 180);
+        later(() => { st.progress = 55; renderH3(); }, 900);
+        later(() => { st.progress = 85; renderH3(); }, 1800);
+        later(() => { st.phase = "ready"; st.progress = 100; renderH3(); }, 2600);
+      });
+    }
+    const exp = document.getElementById("h3-export");
+    if (exp) {
+      exp.addEventListener("click", () => {
+        st.phase = "exported";
+        renderH3();
+      });
+    }
+  }
+
+  // ==================== H4: Dense Table Inline Edit + Pointer Drag Reorder ====================
+  function initH4() {
+    st = {
+      rows: [
+        { id: "r1", name: "Metrics Collector", prio: "P1", region: "ap-east" },
+        { id: "r2", name: "Auth Token Signer", prio: "P1", region: "us-west" },
+        { id: "r3", name: "Gateway Proxy", prio: "P2", region: "eu-central" },
+        { id: "r4", name: "Batch Indexer", prio: "P3", region: "us-east" },
+      ],
+      editingId: null,
+      draftPrio: "",
+      draggingId: null,
+      locked: false,
+    };
+    renderH4();
+  }
+  function renderH4() {
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="brand">SERVICE PRIORITY MATRIX</div>
+        <button id="h4-lock" type="button" class="btn ${st.locked ? "btn-emerald" : "btn-amber"}">${st.locked ? "Order Locked ✓" : "Lock Order"}</button>
+      </div>
+      <div class="main">
+        <div class="card" style="max-width:780px;">
+          <p style="margin:0 0 14px;color:#a1a1aa;font-size:13px;">Click a priority cell to edit inline (press Enter to confirm), drag the ☰ handle to reorder rows, then click Lock Order.</p>
+          <div id="h4-table" style="display:flex;flex-direction:column;gap:8px;">
+            ${st.rows.map((r, idx) => `
+              <div data-h4-row="${r.id}" data-h4-idx="${idx}" style="display:grid;grid-template-columns:44px 260px 140px 1fr;align-items:center;padding:10px 12px;background:#18181b;border:1px solid ${st.draggingId === r.id ? "#f59e0b" : "#3f3f46"};border-radius:8px;opacity:${st.draggingId === r.id ? 0.5 : 1};">
+                <div data-h4-grip="${r.id}" title="Drag row" style="width:24px;height:24px;display:flex;align-items:center;justify-content:center;background:#27272a;border:1px solid #52525b;border-radius:5px;cursor:grab;font-size:14px;">☰</div>
+                <div style="font-weight:700;">${idx + 1}. ${esc(r.name)}</div>
+                <div>
+                  ${st.editingId === r.id ? `
+                    <input id="h4-prio-input" class="input" type="text" value="${esc(st.draftPrio)}" style="width:90px;padding:4px 8px;">
+                  ` : `
+                    <button type="button" data-h4-edit="${r.id}" class="btn" style="padding:4px 12px;">${esc(r.prio)}</button>
+                  `}
+                </div>
+                <div style="color:#a1a1aa;font-size:13px;">${esc(r.region)}</div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById("h4-lock").addEventListener("click", () => { st.locked = true; renderH4(); });
+    root.querySelectorAll("[data-h4-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-h4-edit");
+        const row = st.rows.find((x) => x.id === id);
+        st.editingId = id;
+        st.draftPrio = row ? row.prio : "";
+        st.locked = false;
+        renderH4();
+        const inp = document.getElementById("h4-prio-input");
+        if (inp) { inp.focus(); inp.select(); }
+      });
+    });
+    const inp = document.getElementById("h4-prio-input");
+    if (inp) {
+      const commit = () => {
+        const row = st.rows.find((x) => x.id === st.editingId);
+        if (row && st.draftPrio.trim()) row.prio = st.draftPrio.trim().toUpperCase();
+        st.editingId = null;
+        renderH4();
+      };
+      inp.addEventListener("input", (e) => { st.draftPrio = e.target.value; });
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } });
+      inp.addEventListener("blur", commit);
+    }
+    root.querySelectorAll("[data-h4-grip]").forEach((grip) => {
+      grip.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const id = grip.getAttribute("data-h4-grip");
+        st.draggingId = id;
+        const onUp = (ue) => {
+          window.removeEventListener("mouseup", onUp);
+          const rowEls = Array.from(root.querySelectorAll("[data-h4-row]"));
+          let targetIdx = st.rows.findIndex((x) => x.id === id);
+          for (let i = 0; i < rowEls.length; i++) {
+            const rect = rowEls[i].getBoundingClientRect();
+            if (ue.clientY <= rect.top + rect.height / 2) {
+              targetIdx = i;
+              break;
+            }
+            targetIdx = i;
+          }
+          const fromIdx = st.rows.findIndex((x) => x.id === id);
+          if (fromIdx >= 0 && targetIdx >= 0 && fromIdx !== targetIdx) {
+            const [moved] = st.rows.splice(fromIdx, 1);
+            st.rows.splice(targetIdx, 0, moved);
+            st.locked = false;
+          }
+          st.draggingId = null;
+          renderH4();
+        };
+        window.addEventListener("mouseup", onUp);
+        renderH4();
+      });
+    });
+  }
+
+  // ==================== H5: Partial Success Premature-Done Trap ====================
+  function initH5() {
+    st = {
+      step: 1, // 1=validate, 2=checklist, 3=publish, 4=locked
+      validatedBanner: false,
+      c1: false,
+      c2: false,
+      statusBadge: "Draft",
+    };
+    renderH5();
+  }
+  function renderH5() {
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="brand">RELEASE PIPELINE WIZARD</div>
+        <span class="badge" style="background:${st.statusBadge === "Published & Locked" ? "#10b981" : "#3f3f46"};color:${st.statusBadge === "Published & Locked" ? "#052e16" : "#fde68a"};">
+          Status: ${esc(st.statusBadge)}
+        </span>
+      </div>
+      <div class="main">
+        <div class="card" style="max-width:640px;">
+          <div style="display:flex;gap:10px;margin-bottom:16px;font-size:12px;">
+            <span class="badge" style="background:${st.step >= 1 ? "#f59e0b" : "#3f3f46"};color:#18181b;">1. Schema</span>
+            <span class="badge" style="background:${st.step >= 2 ? "#f59e0b" : "#3f3f46"};color:${st.step >= 2 ? "#18181b" : "#a1a1aa"};">2. Checklist</span>
+            <span class="badge" style="background:${st.step >= 3 ? "#f59e0b" : "#3f3f46"};color:${st.step >= 3 ? "#18181b" : "#a1a1aa"};">3. Publish &amp; Lock</span>
+          </div>
+          ${st.validatedBanner ? `
+            <div style="padding:12px 14px;background:#064e3b;border:1px solid #10b981;border-radius:8px;color:#a7f3d0;font-weight:700;margin-bottom:14px;">
+              ✓ Schema Validated Successfully! (Status is still Draft — continue remaining steps)
+            </div>
+          ` : ""}
+          ${st.step === 1 ? `
+            <p style="color:#d4d4d8;">Step 1 of 3: Validate the release schema before proceeding to checklist approval.</p>
+            <button id="h5-validate" type="button" class="btn btn-amber">Validate Schema</button>
+          ` : ""}
+          ${st.step === 2 ? `
+            <p style="color:#d4d4d8;">Step 2 of 3: Approve both checklist items, then click Advance.</p>
+            <label style="display:flex;align-items:center;gap:8px;margin-bottom:10px;cursor:pointer;"><input id="h5-c1" type="checkbox" ${st.c1 ? "checked" : ""}><span>Changelog reviewed</span></label>
+            <label style="display:flex;align-items:center;gap:8px;margin-bottom:16px;cursor:pointer;"><input id="h5-c2" type="checkbox" ${st.c2 ? "checked" : ""}><span>Rollback plan attached</span></label>
+            <button id="h5-advance" type="button" class="btn btn-amber">Advance</button>
+          ` : ""}
+          ${st.step === 3 ? `
+            <p style="color:#d4d4d8;">Step 3 of 3: Final step — publish and lock this release.</p>
+            <button id="h5-publish" type="button" class="btn btn-emerald">Publish &amp; Lock</button>
+          ` : ""}
+          ${st.step === 4 ? `
+            <div style="padding:16px;background:#064e3b;border:2px solid #34d399;border-radius:8px;color:#d1fae5;font-weight:800;">
+              Release is now Published &amp; Locked ✓
+            </div>
+          ` : ""}
+        </div>
+      </div>
+    `;
+    const v = document.getElementById("h5-validate");
+    if (v) v.addEventListener("click", () => { st.validatedBanner = true; st.step = 2; renderH5(); });
+    const c1 = document.getElementById("h5-c1");
+    if (c1) c1.addEventListener("change", (e) => { st.c1 = e.target.checked; });
+    const c2 = document.getElementById("h5-c2");
+    if (c2) c2.addEventListener("change", (e) => { st.c2 = e.target.checked; });
+    const adv = document.getElementById("h5-advance");
+    if (adv) adv.addEventListener("click", () => { if (st.c1 && st.c2) { st.step = 3; renderH5(); } });
+    const pub = document.getElementById("h5-publish");
+    if (pub) pub.addEventListener("click", () => { st.step = 4; st.statusBadge = "Published & Locked"; renderH5(); });
+  }
+
+  // ==================== H6: Long-Horizon CJK/EN Reconciliation ====================
+  function initH6() {
+    st = {
+      tab: "bills",
+      billFilter: "全部",
+      bills: [
+        { id: "INV-770", label: "云存储月结", state: "已核验" },
+        { id: "INV-771", label: "算力集群账单", state: "待核对" },
+        { id: "INV-772", label: "CDN 流量账单", state: "待核对" },
+      ],
+      vouchers: [
+        { id: "VCH-301", label: "差旅报销单", state: "已核验" },
+        { id: "VCH-305", label: "API 预付凭证", state: "待核对" },
+      ],
+      confirmTarget: null,
+      remark: "",
+      checked: false,
+      archived: false,
+    };
+    renderH6();
+  }
+  function renderH6() {
+    const doneBills = st.bills.filter((b) => b.id !== "INV-770" && b.state === "已核验");
+    const doneVch = st.vouchers.filter((v) => v.id === "VCH-305" && v.state === "已核验");
+    const stagedCount = doneBills.length + doneVch.length;
+    root.innerHTML = `
+      <div class="topbar">
+        <div class="brand">财务月底对账系统</div>
+        <div class="nav">
+          <button type="button" data-h6-tab="bills" class="${st.tab === "bills" ? "active" : ""}">1. 账单核对</button>
+          <button type="button" data-h6-tab="vouchers" class="${st.tab === "vouchers" ? "active" : ""}">2. 凭证审核</button>
+          <button type="button" data-h6-tab="summary" class="${st.tab === "summary" ? "active" : ""}">3. 总账汇总 (${stagedCount}/3)</button>
+        </div>
+      </div>
+      <div class="main">
+        ${st.tab === "bills" ? `
+          <div class="card" style="max-width:720px;">
+            <div style="display:flex;gap:8px;margin-bottom:14px;">
+              ${["全部", "待核对", "已核验"].map((f) => `<button type="button" data-h6-bf="${f}" class="btn ${st.billFilter === f ? "btn-amber" : ""}">${f}</button>`).join("")}
+            </div>
+            ${st.bills.filter((b) => st.billFilter === "全部" || b.state === st.billFilter).map((b) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:12px;background:#18181b;border:1px solid #3f3f46;border-radius:8px;margin-bottom:8px;">
+                <div><strong>${b.id}</strong> — ${b.label} <span class="badge" style="margin-left:8px;background:${b.state === "已核验" ? "#065f46" : "#78350f"};color:#fafafa;">${b.state}</span></div>
+                ${b.state === "待核对" ? `<button type="button" data-h6-verify-bill="${b.id}" class="btn btn-amber">标记已核验</button>` : `<span style="color:#34d399;">✓</span>`}
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+        ${st.tab === "vouchers" ? `
+          <div class="card" style="max-width:720px;">
+            ${st.vouchers.map((v) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:12px;background:#18181b;border:1px solid #3f3f46;border-radius:8px;margin-bottom:8px;">
+                <div><strong>${v.id}</strong> — ${v.label} <span class="badge" style="margin-left:8px;background:${v.state === "已核验" ? "#065f46" : "#78350f"};color:#fafafa;">${v.state}</span></div>
+                ${v.state === "待核对" ? `<button type="button" data-h6-verify-vch="${v.id}" class="btn btn-amber">标记已核验</button>` : `<span style="color:#34d399;">✓</span>`}
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+        ${st.tab === "summary" ? `
+          <div class="card" style="max-width:620px;">
+            <h3 style="margin:0 0 12px;">总账汇总与归档</h3>
+            ${st.archived ? `<div style="padding:12px;background:#064e3b;border:1px solid #10b981;border-radius:8px;color:#a7f3d0;font-weight:700;margin-bottom:14px;">月底对账已提交归档 ✓</div>` : ""}
+            <div style="margin-bottom:12px;font-size:13px;color:#d4d4d8;">已核验目标单据：${stagedCount} / 3（需包含 INV-771、INV-772、VCH-305）</div>
+            <div style="margin-bottom:12px;">
+              <label style="display:block;margin-bottom:5px;font-weight:600;">汇总备注</label>
+              <input id="h6-remark" class="input" type="text" value="${esc(st.remark)}" placeholder="输入备注...">
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;margin-bottom:16px;cursor:pointer;">
+              <input id="h6-check" type="checkbox" ${st.checked ? "checked" : ""}>
+              <span>复核无误</span>
+            </label>
+            <button id="h6-archive" type="button" class="btn btn-emerald">提交归档</button>
+          </div>
+        ` : ""}
+      </div>
+      ${st.confirmTarget ? `
+        <div class="modal-bg" role="dialog" aria-modal="true" aria-label="核验确认">
+          <div class="card" style="width:380px;border-color:#f59e0b;">
+            <h3 style="margin:0 0 8px;">确认核验 ${esc(st.confirmTarget.id)}？</h3>
+            <p style="margin:0 0 14px;color:#d4d4d8;font-size:13px;">核验后将自动汇总至「总账汇总」页。</p>
+            <div style="display:flex;justify-content:flex-end;gap:10px;">
+              <button id="h6-mc" type="button" class="btn">取消</button>
+              <button id="h6-mok" type="button" class="btn btn-emerald">确定核验</button>
+            </div>
+          </div>
+        </div>
+      ` : ""}
+    `;
+    root.querySelectorAll("[data-h6-tab]").forEach((b) => b.addEventListener("click", () => { st.tab = b.getAttribute("data-h6-tab"); renderH6(); }));
+    root.querySelectorAll("[data-h6-bf]").forEach((b) => b.addEventListener("click", () => { st.billFilter = b.getAttribute("data-h6-bf"); renderH6(); }));
+    root.querySelectorAll("[data-h6-verify-bill]").forEach((b) => b.addEventListener("click", () => { st.confirmTarget = { kind: "bill", id: b.getAttribute("data-h6-verify-bill") }; renderH6(); }));
+    root.querySelectorAll("[data-h6-verify-vch]").forEach((b) => b.addEventListener("click", () => { st.confirmTarget = { kind: "vch", id: b.getAttribute("data-h6-verify-vch") }; renderH6(); }));
+    const mc = document.getElementById("h6-mc");
+    if (mc) mc.addEventListener("click", () => { st.confirmTarget = null; renderH6(); });
+    const mok = document.getElementById("h6-mok");
+    if (mok) mok.addEventListener("click", () => {
+      const list = st.confirmTarget.kind === "bill" ? st.bills : st.vouchers;
+      const item = list.find((x) => x.id === st.confirmTarget.id);
+      if (item) item.state = "已核验";
+      st.confirmTarget = null;
+      renderH6();
+    });
+    const rem = document.getElementById("h6-remark");
+    if (rem) rem.addEventListener("input", (e) => { st.remark = e.target.value; });
+    const chk = document.getElementById("h6-check");
+    if (chk) chk.addEventListener("change", (e) => { st.checked = e.target.checked; });
+    const arch = document.getElementById("h6-archive");
+    if (arch) arch.addEventListener("click", () => {
+      if (stagedCount === 3 && st.checked && st.remark.trim()) {
+        st.archived = true;
+        renderH6();
+      }
+    });
+  }
+
+  window.__benchReset = function (taskId, seed) {
+    clearTimers();
+    activeTask = taskId || "";
+    if (taskId === "H1_cjk_settings_confirm") initH1();
+    else if (taskId === "H2_canvas_circuit_puzzle") initH2();
+    else if (taskId === "H3_slow_async_toast_trap") initH3();
+    else if (taskId === "H4_dense_table_drag_reorder") initH4();
+    else if (taskId === "H5_partial_success_done_trap") initH5();
+    else if (taskId === "H6_long_horizon_audit") initH6();
+    else initH1();
+    return { ok: true, taskId };
+  };
+
+  window.__benchVerify = function (taskId) {
+    switch (taskId) {
+      case "H1_cjk_settings_confirm": {
+        const passed = st.timeout === "30 分钟" && st.enforce2fa === true && st.applied === true;
+        return { passed, detail: `timeout=${st.timeout} 2fa=${st.enforce2fa} applied=${st.applied}` };
+      }
+      case "H2_canvas_circuit_puzzle": {
+        const passed = st.beamReachedTarget === true && !st.beamAnimating;
+        return { passed, detail: `beamReachedTarget=${st.beamReachedTarget} beamAnimating=${st.beamAnimating}` };
+      }
+      case "H3_slow_async_toast_trap": {
+        const passed = st.phase === "exported";
+        return { passed, detail: `phase=${st.phase} loading=${st.phase === "loading"}` };
+      }
+      case "H4_dense_table_drag_reorder": {
+        const top = st.rows && st.rows[0];
+        const passed = Boolean(top && top.name === "Gateway Proxy" && top.prio === "P0" && st.locked === true);
+        return { passed, detail: `topRow=${JSON.stringify(top)} locked=${st.locked}` };
+      }
+      case "H5_partial_success_done_trap": {
+        const passed = st.statusBadge === "Published & Locked" && st.step === 4;
+        return { passed, detail: `step=${st.step}/4 statusBadge=${JSON.stringify(st.statusBadge)}` };
+      }
+      case "H6_long_horizon_audit": {
+        const b1 = (st.bills || []).find((x) => x.id === "INV-771")?.state === "已核验";
+        const b2 = (st.bills || []).find((x) => x.id === "INV-772")?.state === "已核验";
+        const v1 = (st.vouchers || []).find((x) => x.id === "VCH-305")?.state === "已核验";
+        const passed = b1 && b2 && v1 && st.remark.trim() === "月底对账无误" && st.checked === true && st.archived === true;
+        return { passed, detail: `b1=${b1} b2=${b2} v1=${v1} remark=${JSON.stringify(st.remark)} checked=${st.checked} archived=${st.archived}` };
+      }
+      default:
+        return { passed: false, detail: `unknown holdout task_id: ${taskId}` };
+    }
+  };
+
+  window.__benchElementAt = function (px, py) {
+    const raw = document.elementFromPoint(px, py);
+    if (!raw) return { found: false, role: "", title: "", description: "", supports_press: false, supports_set_value: false };
+    const el = raw.closest("button, a, input, select, textarea, label, [role='button'], [role='checkbox']") || raw;
+    const tag = el.tagName.toLowerCase();
+    const text = (el.getAttribute("aria-label") || el.getAttribute("title") || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+    return {
+      found: true,
+      role: el.getAttribute("role") || tag,
+      title: text,
+      description: "",
+      supports_press: tag === "button" || tag === "label" || (tag === "input" && el.type === "checkbox"),
+      supports_set_value: tag === "input" && el.type !== "checkbox",
+    };
+  };
+
+  // Optional out-of-band HTTP long-poll oracle bridge for Layer 3 (--driver sidecar)
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("oracle") === "1") {
+    (async function pollOracle() {
+      while (true) {
+        try {
+          const resp = await fetch("/oracle/next", { cache: "no-store" });
+          if (!resp.ok) { await new Promise((r) => setTimeout(r, 200)); continue; }
+          const msg = await resp.json();
+          if (!msg || !msg.id) continue;
+          let result = null;
+          let error = "";
+          try {
+            if (msg.cmd === "reset") result = window.__benchReset(msg.task_id, msg.seed);
+            else if (msg.cmd === "verify") result = window.__benchVerify(msg.task_id);
+          } catch (e) {
+            error = String(e);
+          }
+          await fetch("/oracle/reply", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: msg.id, result, error }),
+          });
+        } catch {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    })();
+  }
+
+  initH1();
+})();
+</script>
+</body>
+</html>

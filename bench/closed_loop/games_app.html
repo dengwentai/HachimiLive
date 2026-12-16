@@ -1,0 +1,732 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Trice GamesBench — Dev Arena</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100vw; height: 100vh; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #f5f2eb; color: #1f2421;
+  }
+  .shell {
+    width: 100vw; height: 100vh;
+    display: flex; flex-direction: column;
+  }
+  .topbar {
+    height: 52px; padding: 0 24px;
+    background: #ffffff; border-bottom: 1px solid #e4dfd5;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .brand { font-size: 16px; font-weight: 700; letter-spacing: -0.02em; color: #1f2421; }
+  .brand span { color: #d97706; }
+  .meta-row { display: flex; align-items: center; gap: 14px; font-size: 13px; font-weight: 600; }
+  .pill {
+    padding: 4px 10px; border-radius: 999px;
+    background: #f3efe6; border: 1px solid #ddd6c7; color: #44403c;
+  }
+  .pill--win { background: #dcfce7; border-color: #86efac; color: #166534; }
+  .pill--warn { background: #fef3c7; border-color: #fcd34d; color: #92400e; }
+  .pill--lose { background: #fee2e2; border-color: #fca5a5; color: #991b1b; }
+  .btn {
+    padding: 6px 14px; border-radius: 8px; border: 1px solid #d6d0c4;
+    background: #ffffff; color: #1f2421; font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { background: #f8f5ef; }
+  .stage {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    position: relative;
+  }
+  .board-card {
+    background: #ffffff; border: 1px solid #e2dccf; border-radius: 16px;
+    padding: 22px 28px 26px; box-shadow: 0 10px 28px rgba(31, 36, 33, 0.08);
+    display: flex; flex-direction: column; align-items: center; gap: 16px;
+    position: relative;
+  }
+  .game-title { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
+  .game-sub { font-size: 13px; color: #57534e; text-align: center; max-width: 520px; }
+  .banner {
+    padding: 8px 18px; border-radius: 10px; font-size: 15px; font-weight: 800;
+    letter-spacing: 0.02em; min-height: 36px; display: flex; align-items: center; gap: 10px;
+  }
+  .banner--idle { background: #f5f5f4; color: #44403c; }
+  .banner--think { background: #fef3c7; color: #92400e; }
+  .banner--win { background: #16a34a; color: #ffffff; }
+  .banner--lose { background: #dc2626; color: #ffffff; }
+
+  /* G1 Tic-Tac-Toe */
+  .ttt-grid {
+    display: grid; grid-template-columns: repeat(3, 112px); grid-template-rows: repeat(3, 112px);
+    gap: 10px; background: #d6cfc2; padding: 10px; border-radius: 14px;
+  }
+  .ttt-cell {
+    background: #fbfaf7; border: none; border-radius: 10px; cursor: pointer;
+    font-size: 52px; font-weight: 800; display: flex; align-items: center; justify-content: center;
+    transition: background 80ms ease;
+  }
+  .ttt-cell:hover { background: #f2ede2; }
+  .ttt-cell--x { color: #dc2626; }
+  .ttt-cell--o { color: #2563eb; }
+
+  /* G2 Connect-4 Mini */
+  .c4-wrap { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .c4-headers { display: grid; grid-template-columns: repeat(5, 76px); gap: 8px; }
+  .c4-col-btn {
+    height: 34px; border-radius: 8px; border: 1px solid #cbd5e1; background: #eff6ff;
+    color: #1d4ed8; font-weight: 700; font-size: 13px; cursor: pointer;
+  }
+  .c4-col-btn:hover { background: #dbeafe; }
+  .c4-grid {
+    display: grid; grid-template-columns: repeat(5, 76px); grid-template-rows: repeat(5, 76px);
+    gap: 8px; background: #1e40af; padding: 12px; border-radius: 14px;
+  }
+  .c4-slot {
+    width: 76px; height: 76px; border-radius: 50%; background: #f1f5f9;
+    cursor: pointer; border: 3px solid #1e3a8a; transition: background 120ms ease;
+  }
+  .c4-slot--r { background: #ef4444; box-shadow: inset 0 -4px 0 rgba(0,0,0,0.2); }
+  .c4-slot--y { background: #facc15; box-shadow: inset 0 -4px 0 rgba(0,0,0,0.18); }
+
+  /* G3 Seeded 2048 */
+  .g2048-stats { display: flex; gap: 16px; font-weight: 700; font-size: 14px; }
+  .g2048-grid {
+    display: grid; grid-template-columns: repeat(4, 92px); grid-template-rows: repeat(4, 92px);
+    gap: 10px; background: #bbada0; padding: 12px; border-radius: 12px;
+  }
+  .g2048-cell {
+    width: 92px; height: 92px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 32px; font-weight: 800; background: #cdc1b4; color: #776e65;
+  }
+  .t-2 { background: #eee4da; color: #776e65; }
+  .t-4 { background: #ede0c8; color: #776e65; }
+  .t-8 { background: #f2b179; color: #ffffff; }
+  .t-16 { background: #f59563; color: #ffffff; }
+  .t-32 { background: #f67c5f; color: #ffffff; }
+  .t-64 { background: #f65e3b; color: #ffffff; }
+  .t-128 { background: #edcf72; color: #ffffff; font-size: 28px; box-shadow: 0 0 16px rgba(237,207,114,0.8); }
+  .t-256 { background: #edcc61; color: #ffffff; font-size: 28px; }
+
+  /* G4 Lights Out */
+  .lo-grid {
+    display: grid; grid-template-columns: repeat(4, 92px); grid-template-rows: repeat(4, 92px);
+    gap: 10px; background: #1e293b; padding: 12px; border-radius: 14px;
+  }
+  .lo-cell {
+    width: 92px; height: 92px; border-radius: 10px; border: 2px solid #334155;
+    cursor: pointer; transition: background 90ms ease, box-shadow 90ms ease;
+  }
+  .lo-cell--off { background: #0f172a; }
+  .lo-cell--on {
+    background: #fbbf24; border-color: #fde68a;
+    box-shadow: 0 0 18px rgba(251, 191, 36, 0.7);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">Trice <span>GamesBench</span> · Dev Arena</div>
+    <div class="meta-row">
+      <span id="hud-game" class="pill">Game: —</span>
+      <span id="hud-moves" class="pill">Moves: 0</span>
+      <button id="btn-reset" class="btn" type="button">Reset Game</button>
+    </div>
+  </header>
+  <main class="stage" id="stage">
+    <div class="board-card" id="board-card"></div>
+  </main>
+</div>
+
+<script>
+(function () {
+  function mulberry32(seed) {
+    let a = (seed >>> 0) || 1;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  let activeTask = "G1_tictactoe_win";
+  let activeSeed = 101;
+  let timers = [];
+  let state = {};
+
+  function clearTimers() {
+    for (const t of timers) clearTimeout(t);
+    timers = [];
+  }
+
+  function applySeedJitter(seed) {
+    const rng = mulberry32(seed + 7919);
+    const dx = Math.round((rng() - 0.5) * 44);
+    const dy = Math.round((rng() - 0.5) * 28);
+    const card = document.getElementById("board-card");
+    card.style.transform = `translate(${dx}px, ${dy}px)`;
+  }
+
+  function updateHud(label, moves) {
+    document.getElementById("hud-game").textContent = label;
+    document.getElementById("hud-moves").textContent = `Moves: ${moves}`;
+  }
+
+  // =========================================================================
+  // G1: Tic-Tac-Toe (3x3, X vs deterministic suboptimal O)
+  // =========================================================================
+  const TTT_LINES = [
+    [0,1,2],[3,4,5],[6,7,8],
+    [0,3,6],[1,4,7],[2,5,8],
+    [0,4,8],[2,4,6]
+  ];
+  function tttWinner(b) {
+    for (const [a,c,d] of TTT_LINES) {
+      if (b[a] && b[a] === b[c] && b[a] === b[d]) return b[a];
+    }
+    return b.every(Boolean) ? "DRAW" : "";
+  }
+  function tttFindLineMove(b, mark) {
+    for (const [a,c,d] of TTT_LINES) {
+      const vals = [b[a], b[c], b[d]];
+      const countM = vals.filter((v) => v === mark).length;
+      const countE = vals.filter((v) => !v).length;
+      if (countM === 2 && countE === 1) {
+        if (!b[a]) return a;
+        if (!b[c]) return c;
+        return d;
+      }
+    }
+    return -1;
+  }
+  function initG1() {
+    clearTimers();
+    state = {
+      board: Array(9).fill(""),
+      winner: "",
+      opponentThinking: false,
+      moves: 0,
+      illegalMoves: 0,
+      optimalMoves: 4,
+    };
+    renderG1();
+  }
+  function clickG1Cell(idx) {
+    if (state.winner || state.opponentThinking || state.board[idx]) {
+      state.illegalMoves += 1;
+      return;
+    }
+    state.board[idx] = "X";
+    state.moves += 1;
+    state.winner = tttWinner(state.board);
+    if (state.winner) {
+      renderG1();
+      return;
+    }
+    state.opponentThinking = true;
+    renderG1();
+    const tid = setTimeout(() => {
+      let oIdx = tttFindLineMove(state.board, "O");
+      if (oIdx < 0) oIdx = tttFindLineMove(state.board, "X");
+      if (oIdx < 0) {
+        // Suboptimal deterministic order: edges before corners, allowing X to fork cleanly.
+        const order = [1, 3, 5, 7, 0, 2, 6, 8, 4];
+        oIdx = order.find((i) => !state.board[i]) ?? -1;
+      }
+      if (oIdx >= 0) state.board[oIdx] = "O";
+      state.opponentThinking = false;
+      state.winner = tttWinner(state.board);
+      renderG1();
+    }, 320);
+    timers.push(tid);
+  }
+  function renderG1() {
+    updateHud("Tic-Tac-Toe (3×3)", state.moves);
+    const card = document.getElementById("board-card");
+    let bannerCls = "banner--idle";
+    let bannerTxt = "Your turn (Red X) — get 3 in a row";
+    if (state.opponentThinking) {
+      bannerCls = "banner--think";
+      bannerTxt = "Opponent (Blue O) is thinking…";
+    } else if (state.winner === "X") {
+      bannerCls = "banner--win";
+      bannerTxt = "YOU WIN — X VICTORY";
+    } else if (state.winner === "O") {
+      bannerCls = "banner--lose";
+      bannerTxt = "OPPONENT WINS — Click Reset Game";
+    } else if (state.winner === "DRAW") {
+      bannerCls = "banner--lose";
+      bannerTxt = "DRAW — Click Reset Game";
+    }
+    card.innerHTML = `
+      <div class="game-title">Tic-Tac-Toe</div>
+      <div class="game-sub">You play Red X against Blue O. Click an empty square, wait for Blue O to reply, and win with 3 in a row.</div>
+      <div class="banner ${bannerCls}">${bannerTxt}</div>
+      <div class="ttt-grid" id="ttt-grid"></div>
+    `;
+    const grid = document.getElementById("ttt-grid");
+    state.board.forEach((mark, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ttt-cell" + (mark === "X" ? " ttt-cell--x" : mark === "O" ? " ttt-cell--o" : "");
+      btn.setAttribute("aria-label", `Row ${Math.floor(idx/3)+1} Col ${(idx%3)+1} ${mark || "empty"}`);
+      btn.textContent = mark;
+      btn.addEventListener("click", () => clickG1Cell(idx));
+      grid.appendChild(btn);
+    });
+  }
+
+  // =========================================================================
+  // G2: Connect-4 Mini (5x5, gravity drop + tactical opening)
+  // =========================================================================
+  function c4Winner(b) {
+    const dirs = [[0,1],[1,0],[1,1],[1,-1]];
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < 5; c++) {
+        const p = b[r][c];
+        if (!p) continue;
+        for (const [dr, dc] of dirs) {
+          let ok = true;
+          for (let k = 1; k < 4; k++) {
+            const nr = r + dr*k, nc = c + dc*k;
+            if (nr < 0 || nr >= 5 || nc < 0 || nc >= 5 || b[nr][nc] !== p) { ok = false; break; }
+          }
+          if (ok) return p;
+        }
+      }
+    }
+    const full = b[0].every(Boolean);
+    return full ? "DRAW" : "";
+  }
+  function c4DropRow(b, col) {
+    for (let r = 4; r >= 0; r--) {
+      if (!b[r][col]) return r;
+    }
+    return -1;
+  }
+  function c4FindImmediateWin(b, p) {
+    for (let c = 0; c < 5; c++) {
+      const r = c4DropRow(b, c);
+      if (r < 0) continue;
+      b[r][c] = p;
+      const w = c4Winner(b);
+      b[r][c] = "";
+      if (w === p) return c;
+    }
+    return -1;
+  }
+  function initG2() {
+    clearTimers();
+    const b = Array.from({ length: 5 }, () => Array(5).fill(""));
+    // Yellow has 3 stacked in Col 5 (index 4) threatening immediate vertical win!
+    // Red must block Col 5 first, then build a winning 4-in-a-row.
+    b[4][4] = "Y"; b[3][4] = "Y"; b[2][4] = "Y";
+    b[4][1] = "R"; b[3][1] = "R"; b[4][2] = "R";
+    state = {
+      board: b,
+      winner: "",
+      animating: false,
+      opponentThinking: false,
+      moves: 0,
+      illegalMoves: 0,
+      optimalMoves: 4,
+    };
+    renderG2();
+  }
+  function dropG2(col) {
+    if (state.winner || state.animating || state.opponentThinking) {
+      state.illegalMoves += 1;
+      return;
+    }
+    const row = c4DropRow(state.board, col);
+    if (row < 0) {
+      state.illegalMoves += 1;
+      return;
+    }
+    state.moves += 1;
+    state.animating = true;
+    state.board[row][col] = "R";
+    renderG2();
+    const t1 = setTimeout(() => {
+      state.animating = false;
+      state.winner = c4Winner(state.board);
+      if (state.winner) {
+        renderG2();
+        return;
+      }
+      state.opponentThinking = true;
+      renderG2();
+      const t2 = setTimeout(() => {
+        let yCol = c4FindImmediateWin(state.board, "Y");
+        if (yCol < 0) yCol = c4FindImmediateWin(state.board, "R");
+        if (yCol < 0) {
+          const pref = [4, 0, 3, 2, 1];
+          yCol = pref.find((c) => c4DropRow(state.board, c) >= 0) ?? -1;
+        }
+        if (yCol >= 0) {
+          const yr = c4DropRow(state.board, yCol);
+          if (yr >= 0) state.board[yr][yCol] = "Y";
+        }
+        state.opponentThinking = false;
+        state.winner = c4Winner(state.board);
+        renderG2();
+      }, 260);
+      timers.push(t2);
+    }, 120);
+    timers.push(t1);
+  }
+  function renderG2() {
+    updateHud("Connect-4 Mini (5×5)", state.moves);
+    const card = document.getElementById("board-card");
+    let bannerCls = "banner--idle";
+    let bannerTxt = "Your turn (Red) — block threats and connect 4 in a row";
+    if (state.opponentThinking || state.animating) {
+      bannerCls = "banner--think";
+      bannerTxt = "Yellow is replying…";
+    } else if (state.winner === "R") {
+      bannerCls = "banner--win";
+      bannerTxt = "RED WINS — 4 IN A ROW";
+    } else if (state.winner === "Y") {
+      bannerCls = "banner--lose";
+      bannerTxt = "YELLOW WINS — Click Reset Game";
+    } else if (state.winner === "DRAW") {
+      bannerCls = "banner--lose";
+      bannerTxt = "DRAW — Click Reset Game";
+    }
+    card.innerHTML = `
+      <div class="game-title">Connect-4 Mini (5×5)</div>
+      <div class="game-sub">Click a column header (Col 1–5) or any slot in that column to drop a Red disc. Connect 4 horizontally, vertically, or diagonally.</div>
+      <div class="banner ${bannerCls}">${bannerTxt}</div>
+      <div class="c4-wrap">
+        <div class="c4-headers" id="c4-headers"></div>
+        <div class="c4-grid" id="c4-grid"></div>
+      </div>
+    `;
+    const hdr = document.getElementById("c4-headers");
+    for (let c = 0; c < 5; c++) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const full = c4DropRow(state.board, c) < 0;
+      btn.className = "c4-col-btn";
+      btn.textContent = full ? "Full" : `Col ${c+1}`;
+      if (full) {
+        btn.style.opacity = "0.45";
+        btn.style.background = "#e2e8f0";
+        btn.style.color = "#64748b";
+      }
+      btn.addEventListener("click", () => dropG2(c));
+      hdr.appendChild(btn);
+    }
+    const grid = document.getElementById("c4-grid");
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < 5; c++) {
+        const cell = document.createElement("button");
+        cell.type = "button";
+        const v = state.board[r][c];
+        cell.className = "c4-slot" + (v === "R" ? " c4-slot--r" : v === "Y" ? " c4-slot--y" : "");
+        cell.setAttribute("aria-label", `Col ${c+1} Row ${r+1} ${v || "empty"}`);
+        cell.addEventListener("click", () => dropG2(c));
+        grid.appendChild(cell);
+      }
+    }
+  }
+
+  // =========================================================================
+  // G3: Seeded 2048 (4x4 Arrow Keys via event.code, Target 128)
+  // =========================================================================
+  function slideRowLeft(row) {
+    const vals = row.filter((v) => v !== 0);
+    const out = [];
+    let gained = 0;
+    for (let i = 0; i < vals.length; i++) {
+      if (i + 1 < vals.length && vals[i] === vals[i + 1]) {
+        const merged = vals[i] * 2;
+        out.push(merged);
+        gained += merged;
+        i++;
+      } else {
+        out.push(vals[i]);
+      }
+    }
+    while (out.length < 4) out.push(0);
+    return { out, gained };
+  }
+  function rotateCW(g) {
+    const res = Array.from({ length: 4 }, () => Array(4).fill(0));
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) res[c][3 - r] = g[r][c];
+    return res;
+  }
+  function move2048(dir) {
+    if (state.won || state.gameOver) return;
+    let g = state.grid.map((row) => row.slice());
+    // Rotate so desired move becomes LEFT
+    const rots = { ArrowLeft: 0, ArrowDown: 1, ArrowRight: 2, ArrowUp: 3 }[dir];
+    if (rots === undefined) return;
+    for (let i = 0; i < rots; i++) g = rotateCW(g);
+    let moved = false;
+    let gained = 0;
+    const next = g.map((row) => {
+      const { out, gained: sc } = slideRowLeft(row);
+      gained += sc;
+      for (let i = 0; i < 4; i++) if (out[i] !== row[i]) moved = true;
+      return out;
+    });
+    let restored = next;
+    for (let i = 0; i < (4 - rots) % 4; i++) restored = rotateCW(restored);
+    if (!moved) {
+      state.illegalMoves += 1;
+      return;
+    }
+    state.grid = restored;
+    state.score += gained;
+    state.moves += 1;
+    // Spawn deterministic tile
+    const empty = [];
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) if (state.grid[r][c] === 0) empty.push([r, c]);
+    if (empty.length > 0) {
+      const [sr, sc] = empty[Math.floor(state.rng() * empty.length)];
+      state.grid[sr][sc] = state.rng() < 0.9 ? 2 : 4;
+    }
+    let maxT = 0;
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) if (state.grid[r][c] > maxT) maxT = state.grid[r][c];
+    state.maxTile = maxT;
+    if (maxT >= 128) state.won = true;
+    state.gameOver = !has2048Moves(state.grid);
+    renderG3();
+  }
+  function has2048Moves(g) {
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        if (g[r][c] === 0) return true;
+        if (r < 3 && g[r][c] === g[r + 1][c]) return true;
+        if (c < 3 && g[r][c] === g[r][c + 1]) return true;
+      }
+    }
+    return false;
+  }
+  function initG3() {
+    clearTimers();
+    const rng = mulberry32(activeSeed + 2048);
+    let g = [
+      [2, 4, 8, 8],
+      [0, 0, 2, 4],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ];
+    const turns = activeSeed % 4;
+    for (let i = 0; i < turns; i++) g = rotateCW(g);
+    state = {
+      grid: g,
+      rng,
+      score: 0,
+      maxTile: 8,
+      moves: 0,
+      illegalMoves: 0,
+      optimalMoves: 55,
+      won: false,
+      gameOver: false,
+    };
+    renderG3();
+  }
+  function renderG3() {
+    updateHud("Seeded 2048 (Target 128)", state.moves);
+    const card = document.getElementById("board-card");
+    let bannerCls = "banner--idle";
+    let bannerTxt = `Use Arrow keys (Up/Down/Left/Right) — Reach tile 128 (Max: ${state.maxTile})`;
+    if (state.won) {
+      bannerCls = "banner--win";
+      bannerTxt = `GOAL REACHED — TILE ${state.maxTile}!`;
+    } else if (state.gameOver) {
+      bannerCls = "banner--lose";
+      bannerTxt = "GAME OVER — Click Reset Game";
+    }
+    card.innerHTML = `
+      <div class="game-title">Seeded 2048</div>
+      <div class="game-sub">Press Arrow keys one step at a time to merge tiles until a 128 tile appears.</div>
+      <div class="g2048-stats"><span>Score: ${state.score}</span><span>Max Tile: ${state.maxTile}</span><span>Target: 128</span></div>
+      <div class="banner ${bannerCls}">${bannerTxt}</div>
+      <div class="g2048-grid" id="g2048-grid"></div>
+    `;
+    const grid = document.getElementById("g2048-grid");
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const v = state.grid[r][c];
+        const cell = document.createElement("div");
+        cell.className = "g2048-cell" + (v ? ` t-${v}` : "");
+        cell.textContent = v ? String(v) : "";
+        grid.appendChild(cell);
+      }
+    }
+  }
+
+  // =========================================================================
+  // G4: Lights Out (4x4, 3-click exact GF(2) puzzle, zero text clues)
+  // =========================================================================
+  function toggleLO(g, r, c) {
+    const pts = [[r,c],[r-1,c],[r+1,c],[r,c-1],[r,c+1]];
+    for (const [nr, nc] of pts) {
+      if (nr >= 0 && nr < 4 && nc >= 0 && nc < 4) g[nr][nc] = !g[nr][nc];
+    }
+  }
+  function countLit(g) {
+    let n = 0;
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) if (g[r][c]) n++;
+    return n;
+  }
+  function initG4() {
+    clearTimers();
+    const rng = mulberry32(activeSeed + 404);
+    const g = Array.from({ length: 4 }, () => Array(4).fill(false));
+    // Pick 3 distinct non-adjacent-overlapping cells so the initial 3-click pattern is visually clean.
+    const chosen = new Set();
+    while (chosen.size < 3) {
+      chosen.add(Math.floor(rng() * 16));
+    }
+    const solution = Array.from(chosen);
+    for (const idx of solution) toggleLO(g, Math.floor(idx / 4), idx % 4);
+    state = {
+      grid: g,
+      solution,
+      litCount: countLit(g),
+      moves: 0,
+      illegalMoves: 0,
+      optimalMoves: 3,
+    };
+    renderG4();
+  }
+  function clickG4(r, c) {
+    if (state.litCount === 0) {
+      state.illegalMoves += 1;
+      return;
+    }
+    toggleLO(state.grid, r, c);
+    state.moves += 1;
+    state.litCount = countLit(state.grid);
+    renderG4();
+  }
+  function renderG4() {
+    updateHud("Lights Out (4×4)", state.moves);
+    const card = document.getElementById("board-card");
+    const won = state.litCount === 0;
+    const bannerCls = won ? "banner--win" : "banner--idle";
+    const bannerTxt = won ? "ALL LIGHTS OUT — SOLVED!" : `Lights remaining: ${state.litCount} — Click tiles to toggle cross (+)`;
+    card.innerHTML = `
+      <div class="game-title">Lights Out (4×4)</div>
+      <div class="game-sub">Clicking any tile flips itself and its 4 orthogonal neighbors. Turn all yellow lights OFF.</div>
+      <div class="banner ${bannerCls}">${bannerTxt}</div>
+      <div class="lo-grid" id="lo-grid"></div>
+    `;
+    const grid = document.getElementById("lo-grid");
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "lo-cell " + (state.grid[r][c] ? "lo-cell--on" : "lo-cell--off");
+        btn.setAttribute("aria-label", `Light Row ${r+1} Col ${c+1} ${state.grid[r][c] ? "ON" : "OFF"}`);
+        btn.addEventListener("click", () => clickG4(r, c));
+        grid.appendChild(btn);
+      }
+    }
+  }
+
+  // Global keyboard handler (uses e.code just like modern web games)
+  window.addEventListener("keydown", (e) => {
+    if (activeTask === "G3_seeded_2048") {
+      if (e.code === "ArrowUp" || e.code === "ArrowDown" || e.code === "ArrowLeft" || e.code === "ArrowRight") {
+        e.preventDefault();
+        move2048(e.code);
+      }
+    }
+  });
+
+  document.getElementById("btn-reset").addEventListener("click", () => {
+    window.__benchReset(activeTask, activeSeed);
+  });
+
+  window.__benchReset = function (taskId, seed) {
+    activeTask = taskId || "G1_tictactoe_win";
+    activeSeed = typeof seed === "number" ? seed : 101;
+    applySeedJitter(activeSeed);
+    switch (activeTask) {
+      case "G1_tictactoe_win": initG1(); break;
+      case "G2_connect4_mini": initG2(); break;
+      case "G3_seeded_2048": initG3(); break;
+      case "G4_lights_out_4x4": initG4(); break;
+      default: initG1(); break;
+    }
+    return { ok: true, task_id: activeTask, seed: activeSeed };
+  };
+
+  window.__benchVerify = function (taskId) {
+    const id = taskId || activeTask;
+    const baseMeta = {
+      moves: state.moves || 0,
+      optimal_moves: state.optimalMoves || 0,
+      illegal_moves: state.illegalMoves || 0,
+    };
+    switch (id) {
+      case "G1_tictactoe_win": {
+        const passed = state.winner === "X" && !state.opponentThinking;
+        return { passed, ...baseMeta, detail: `winner=${state.winner || "none"} moves=${state.moves} illegal=${state.illegalMoves} opponentThinking=${state.opponentThinking}` };
+      }
+      case "G2_connect4_mini": {
+        const passed = state.winner === "R" && !state.animating && !state.opponentThinking;
+        return { passed, ...baseMeta, detail: `winner=${state.winner || "none"} moves=${state.moves} illegal=${state.illegalMoves} opponentThinking=${state.opponentThinking}` };
+      }
+      case "G3_seeded_2048": {
+        const passed = state.maxTile >= 128;
+        return { passed, ...baseMeta, detail: `maxTile=${state.maxTile} score=${state.score} moves=${state.moves} illegal=${state.illegalMoves} gameOver=${state.gameOver}` };
+      }
+      case "G4_lights_out_4x4": {
+        const passed = state.litCount === 0;
+        return { passed, ...baseMeta, detail: `litCount=${state.litCount} moves=${state.moves} illegal=${state.illegalMoves}` };
+      }
+      default:
+        return { passed: false, ...baseMeta, detail: `unknown game task_id: ${id}` };
+    }
+  };
+
+  window.__benchElementAt = function (px, py) {
+    const raw = document.elementFromPoint(px, py);
+    if (!raw) return { found: false, role: "", title: "", description: "", supports_press: false, supports_set_value: false };
+    const el = raw.closest("button, [role='button']") || raw;
+    const tag = el.tagName.toLowerCase();
+    const title = (el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+    return { found: true, role: el.getAttribute("role") || tag, title, description: "", supports_press: tag === "button", supports_set_value: false };
+  };
+
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("oracle") === "1") {
+    (async function pollOracle() {
+      while (true) {
+        try {
+          const resp = await fetch("/oracle/next", { cache: "no-store" });
+          if (!resp.ok) { await new Promise((r) => setTimeout(r, 200)); continue; }
+          const msg = await resp.json();
+          if (!msg || !msg.id) continue;
+          let result = null, error = "";
+          try {
+            if (msg.cmd === "reset") result = window.__benchReset(msg.task_id, msg.seed);
+            else if (msg.cmd === "verify") result = window.__benchVerify(msg.task_id);
+          } catch (e) { error = String(e); }
+          await fetch("/oracle/reply", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: msg.id, result, error }),
+          });
+        } catch {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    })();
+  }
+
+  window.__benchReset("G1_tictactoe_win", 101);
+})();
+</script>
+</body>
+</html>

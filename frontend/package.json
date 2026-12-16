@@ -1,0 +1,9 @@
+{
+  "name": "hachimi-frontend",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {
+    "build": "bun build src/main.ts --outdir ../cmd/hachimi/webdist --minify --target browser && bun -e \"const fs=require('fs'); for(const f of ['index.html','styles.css']) fs.copyFileSync(f, '../cmd/hachimi/webdist/'+f)\"",
+    "dev": "bun build src/main.ts --outdir ../cmd/hachimi/webdist --watch --target browser"
+  }
+}

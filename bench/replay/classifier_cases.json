@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "grid_w": 64,
+  "grid_h": 40,
+  "cases": [
+    {
+      "name": "no_change_identical_frames",
+      "baseline_fill": 120,
+      "frames": [
+        { "timestamp_ms": 1000, "fill": 120 },
+        { "timestamp_ms": 1033, "fill": 120 },
+        { "timestamp_ms": 1066, "fill": 120 },
+        { "timestamp_ms": 1100, "fill": 120 }
+      ],
+      "expected_status": "NO_CHANGE",
+      "expected_frame_count": 1
+    },
+    {
+      "name": "no_change_blinking_caret",
+      "baseline_fill": 120,
+      "frames": [
+        { "timestamp_ms": 1000, "fill": 120, "patches": [{ "start": 100, "len": 1, "value": 240 }] },
+        { "timestamp_ms": 1033, "fill": 120, "patches": [{ "start": 100, "len": 1, "value": 120 }] },
+        { "timestamp_ms": 1066, "fill": 120, "patches": [{ "start": 100, "len": 1, "value": 240 }] },
+        { "timestamp_ms": 1100, "fill": 120, "patches": [{ "start": 100, "len": 1, "value": 120 }] }
+      ],
+      "expected_status": "NO_CHANGE",
+      "expected_frame_count": 1
+    },
+    {
+      "name": "static_after_settle",
+      "baseline_fill": 40,
+      "frames": [
+        { "timestamp_ms": 1000, "fill": 40, "patches": [{ "start": 0, "len": 60, "value": 180 }] },
+        { "timestamp_ms": 1033, "fill": 40, "patches": [{ "start": 0, "len": 60, "value": 180 }] },
+        { "timestamp_ms": 1066, "fill": 40, "patches": [{ "start": 0, "len": 60, "value": 180 }] },
+        { "timestamp_ms": 1100, "fill": 40, "patches": [{ "start": 0, "len": 60, "value": 180 }] }
+      ],
+      "expected_status": "STATIC",
+      "expected_frame_count": 1
+    },
+    {
+      "name": "transient_toast_spike_and_revert",
+      "baseline_fill": 50,
+      "frames": [
+        { "timestamp_ms": 1000, "fill": 50, "patches": [{ "start": 200, "len": 120, "value": 230 }] },
+        { "timestamp_ms": 1050, "fill": 50 },
+        { "timestamp_ms": 1083, "fill": 50 },
+        { "timestamp_ms": 1116, "fill": 50 }
+      ],
+      "expected_status": "TRANSIENT",
+      "expected_frame_count": 2
+    },
+    {
+      "name": "dynamic_continuous_streaming",
+      "baseline_fill": 30,
+      "frames": [
+        { "timestamp_ms": 1000, "fill": 30, "patches": [{ "start": 0, "len": 40, "value": 190 }] },
+        { "timestamp_ms": 1100, "fill": 30, "patches": [{ "start": 0, "len": 80, "value": 190 }] },
+        { "timestamp_ms": 1200, "fill": 30, "patches": [{ "start": 0, "len": 120, "value": 190 }] },
+        { "timestamp_ms": 1300, "fill": 30, "patches": [{ "start": 0, "len": 160, "value": 190 }] }
+      ],
+      "expected_status": "DYNAMIC",
+      "expected_frame_count": 2
+    },
+    {
+      "name": "monotonic_two_step_transition_is_static",
+      "baseline_fill": 100,
+      "frames": [
+        { "timestamp_ms": 1000, "fill": 160 },
+        { "timestamp_ms": 1033, "fill": 220 },
+        { "timestamp_ms": 1066, "fill": 220 },
+        { "timestamp_ms": 1100, "fill": 220 }
+      ],
+      "expected_status": "STATIC",
+      "expected_frame_count": 1
+    }
+  ]
+}
