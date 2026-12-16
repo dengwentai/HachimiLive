@@ -883,6 +883,13 @@ async function main() {
     const frontierHoldoutUrl = `${appOrigin}/frontier_holdout_app.html`;
 
     const lumaHelperScript = `
+      try {
+        if (document.documentElement) document.documentElement.style.overscrollBehavior = "none";
+        document.addEventListener("DOMContentLoaded", () => {
+          if (document.documentElement) document.documentElement.style.overscrollBehavior = "none";
+          if (document.body) document.body.style.overscrollBehavior = "none";
+        });
+      } catch {}
       if (!window.__decodeLumaGrid) {
         const __c = new OffscreenCanvas(${GRID_W}, ${GRID_H});
         const __ctx = __c.getContext("2d", { willReadFrequently: true });
@@ -936,6 +943,7 @@ async function main() {
           "--disable-renderer-backgrounding",
           "--disable-backgrounding-occluded-windows",
           "--overscroll-history-navigation=0",
+          "--disable-features=OverscrollHistoryNavigation",
           "--remote-debugging-port=0",
           `--window-size=${VIEWPORT_WIDTH},${VIEWPORT_HEIGHT}`,
           "--force-device-scale-factor=1",
@@ -1147,6 +1155,7 @@ async function main() {
                     await cdp.send("Page.navigate", { url: targetUrl }, 8000);
                     await Bun.sleep(80);
                     await waitForBenchReady(targetPath);
+                    await cdp.send("Page.resetNavigationHistory", {}, 5000).catch(() => {});
                   }
                 }
                 await cdp!.send("Input.dispatchMouseEvent", {

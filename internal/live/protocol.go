@@ -153,9 +153,13 @@ type wireSessionResumptionUpdate struct {
 }
 
 type wireUsageMetadata struct {
-	PromptTokenCount     int `json:"promptTokenCount,omitempty"`
-	ResponseTokenCount   int `json:"responseTokenCount,omitempty"`
-	CandidatesTokenCount int `json:"candidatesTokenCount,omitempty"`
+	PromptTokenCount        int `json:"promptTokenCount,omitempty"`
+	CachedContentTokenCount int `json:"cachedContentTokenCount,omitempty"`
+	ToolUsePromptTokenCount int `json:"toolUsePromptTokenCount,omitempty"`
+	ResponseTokenCount      int `json:"responseTokenCount,omitempty"`
+	CandidatesTokenCount    int `json:"candidatesTokenCount,omitempty"`
+	ThoughtsTokenCount      int `json:"thoughtsTokenCount,omitempty"`
+	TotalTokenCount         int `json:"totalTokenCount,omitempty"`
 }
 
 type wireRPCError struct {
@@ -280,15 +284,16 @@ func buildToolResponseMessage(responses []core.LiveToolResponse, nonBlocking boo
 			Name:     r.Name,
 			Response: respMap,
 		}
-		if len(r.JPEG) > 0 {
-			item.Parts = []wireFunctionResponsePart{
-				{
-					InlineData: &wireBlob{
-						MimeType: "image/jpeg",
-						Data:     base64.StdEncoding.EncodeToString(r.JPEG),
-					},
-				},
+		for _, jpg := range r.JPEGs {
+			if len(jpg) == 0 {
+				continue
 			}
+			item.Parts = append(item.Parts, wireFunctionResponsePart{
+				InlineData: &wireBlob{
+					MimeType: "image/jpeg",
+					Data:     base64.StdEncoding.EncodeToString(jpg),
+				},
+			})
 		}
 		out = append(out, item)
 	}
@@ -377,12 +382,21 @@ func parseServerMessage(msg wireServerMessage) (ev core.LiveServerEvent, hasEven
 	}
 
 	if u := msg.UsageMetadata; u != nil {
+		promptTokens := u.PromptTokenCount + u.ToolUsePromptTokenCount
 		respTokens := u.ResponseTokenCount
 		if respTokens == 0 && u.CandidatesTokenCount > 0 {
 			respTokens = u.CandidatesTokenCount
 		}
-		if u.PromptTokenCount > 0 || respTokens > 0 {
-			ev.PromptTokens = u.PromptTokenCount
+		respTokens += u.ThoughtsTokenCount
+		if respTokens == 0 && u.TotalTokenCount > promptTokens {
+			respTokens = u.TotalTokenCount - promptTokens
+		}
+		if promptTokens == 0 && u.TotalTokenCount > respTokens {
+			promptTokens = u.TotalTokenCount - respTokens
+		}
+		if promptTokens > 0 || respTokens > 0 || u.CachedContentTokenCount > 0 {
+			ev.PromptTokens = promptTokens
+			ev.CachedTokens = u.CachedContentTokenCount
 			ev.ResponseTokens = respTokens
 			hasEvent = true
 		}

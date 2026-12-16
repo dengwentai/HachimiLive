@@ -139,6 +139,7 @@ type OrchestratorEvent struct {
 	AudioPCM24kB64 string       `json:"audio_pcm24k_b64,omitempty"`
 	LatencyMs      int64        `json:"latency_ms,omitempty"`
 	PromptTokens   int          `json:"prompt_tokens,omitempty"`
+	CachedTokens   int          `json:"cached_tokens,omitempty"`
 	ResponseTokens int          `json:"response_tokens,omitempty"`
 	VideoFrames    int          `json:"video_frames,omitempty"`
 	AudioBytesOut  int          `json:"audio_bytes_out,omitempty"`
@@ -158,7 +159,7 @@ type LiveToolResponse struct {
 	ID       string
 	Name     string
 	Response map[string]any
-	JPEG     []byte
+	JPEGs    [][]byte
 }
 
 type LiveServerEvent struct {
@@ -172,6 +173,7 @@ type LiveServerEvent struct {
 	Interrupted         bool
 	GoAwayTimeLeftMs    int64
 	PromptTokens        int
+	CachedTokens        int
 	ResponseTokens      int
 	Err                 error
 }

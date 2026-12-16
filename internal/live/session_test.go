@@ -215,8 +215,11 @@ func TestSetupHandshakeGemini4LiveAndExtendedThinking(t *testing.T) {
 		}
 		params := decl["parameters"].(map[string]any)
 		order := params["propertyOrdering"].([]any)
-		if len(order) < 2 || order[0] != "think" || order[1] != "ledger" {
-			t.Fatalf("tool %s: expected think, ledger first in propertyOrdering, got %v", wt, order)
+		if len(order) < 1 || order[0] != "think" {
+			t.Fatalf("tool %s: expected think first in propertyOrdering, got %v", wt, order)
+		}
+		if _, hasLedger := params["properties"].(map[string]any)["ledger"]; hasLedger {
+			t.Fatalf("tool %s: legacy ledger field must not exist in stream-native schema", wt)
 		}
 		if wt == "point_at" {
 			xProp := params["properties"].(map[string]any)["x"].(map[string]any)
@@ -599,7 +602,7 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 			ID:       "tc-zoom-1",
 			Name:     "zoom",
 			Response: map[string]any{"status": "ZOOM_CROP"},
-			JPEG:     cropJPEG,
+			JPEGs:    [][]byte{cropJPEG},
 		},
 		{
 			ID:       "tc-batch-2",

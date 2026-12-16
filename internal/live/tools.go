@@ -44,21 +44,7 @@ func coordSchema(desc string) *Schema {
 func thinkSchema() *Schema {
 	return &Schema{
 		Type:        "STRING",
-		Description: "Concise 1-line reflex or 2-3 clause row/arithmetic audit emitted BEFORE coordinates.",
-	}
-}
-
-func ledgerSchema() *Schema {
-	return &Schema{
-		Type:        "STRING",
-		Description: "Compact persistent working-memory state summary (completed subgoals, values read, remaining targets) that survives sliding-window context compression.",
-	}
-}
-
-func noteSchema() *Schema {
-	return &Schema{
-		Type:        "STRING",
-		Description: "Optional brief action note for operator telemetry.",
+		Description: "Optional brief reasoning or state note.",
 	}
 }
 
@@ -77,13 +63,12 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 	return []FunctionDeclaration{
 		{
 			Name:        "batch",
-			Description: "Execute a multi-step same-screen action chunk in one round-trip (e.g. click field + type_text + press_key Return, or toggling multiple visible controls). Aborts mid-batch automatically if unexpected screen layout change occurs.",
+			Description: "Execute a multi-step same-screen action chunk in one round-trip (e.g. filling multiple form inputs, select_all + typing + clicking submit, or toggling multiple visible controls). Aborts mid-batch automatically if unexpected screen layout change occurs.",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
+					"think": thinkSchema(),
 					"steps": {
 						Type:        "ARRAY",
 						Description: "Ordered atomic UI steps to execute sequentially on the current screen.",
@@ -102,7 +87,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 								"dy":                  {Type: "INTEGER", Description: "Vertical scroll delta (dy > 0 scrolls down, dy < 0 scrolls up)."},
 								"dx":                  {Type: "INTEGER", Description: "Horizontal scroll delta (dx > 0 scrolls right, dx < 0 scrolls left)."},
 								"text":                {Type: "STRING", Description: "Literal text to type for type_text."},
-								"select_all":          {Type: "BOOLEAN", Description: "Select all existing field text before typing."},
+								"select_all":          {Type: "BOOLEAN", Description: "Clear/replace existing field text before typing."},
 								"press_enter":         {Type: "BOOLEAN", Description: "Press Return after typing."},
 								"key":                 {Type: "STRING", Description: "Key or shortcut combo for press_key (Return, Escape, Tab, Ctrl+a, Up, Down, Left, Right, etc.)."},
 								"confirm_destructive": {Type: "BOOLEAN", Description: "Set true ONLY when user explicitly requested a destructive/irreversible action."},
@@ -112,8 +97,8 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 						},
 					},
 				},
-				PropertyOrdering: []string{"think", "ledger", "steps"},
-				Required:         []string{"think", "steps"},
+				PropertyOrdering: []string{"think", "steps"},
+				Required:         []string{"steps"},
 			},
 		},
 		{
@@ -123,13 +108,12 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
-					"label":  {Type: "STRING", Description: "Short visual callout label shown next to the highlighted target."},
+					"think": thinkSchema(),
+					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"label": {Type: "STRING", Description: "Short visual callout label shown next to the highlighted target."},
 				},
-				PropertyOrdering: []string{"think", "ledger", "x", "y", "label"},
+				PropertyOrdering: []string{"think", "x", "y", "label"},
 				Required:         []string{"x", "y", "label"},
 			},
 		},
@@ -141,13 +125,11 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
 					"think":               thinkSchema(),
-					"ledger":              ledgerSchema(),
 					"x":                   coordSchema("Normalized X coordinate in [0, 1000]."),
 					"y":                   coordSchema("Normalized Y coordinate in [0, 1000]."),
 					"confirm_destructive": {Type: "BOOLEAN", Description: "Set true ONLY when user explicitly requested a destructive/irreversible action."},
-					"note":                noteSchema(),
 				},
-				PropertyOrdering: []string{"think", "ledger", "x", "y", "confirm_destructive", "note"},
+				PropertyOrdering: []string{"think", "x", "y", "confirm_destructive"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -158,13 +140,11 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
 				},
-				PropertyOrdering: []string{"think", "ledger", "x", "y", "note"},
+				PropertyOrdering: []string{"think", "x", "y"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -175,13 +155,11 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
 				},
-				PropertyOrdering: []string{"think", "ledger", "x", "y", "note"},
+				PropertyOrdering: []string{"think", "x", "y"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -192,13 +170,11 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
 				},
-				PropertyOrdering: []string{"think", "ledger", "x", "y", "note"},
+				PropertyOrdering: []string{"think", "x", "y"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -209,52 +185,48 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x1":     coordSchema("Start X coordinate in [0, 1000]."),
-					"y1":     coordSchema("Start Y coordinate in [0, 1000]."),
-					"x2":     coordSchema("End X coordinate in [0, 1000]."),
-					"y2":     coordSchema("End Y coordinate in [0, 1000]."),
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"x1":    coordSchema("Start X coordinate in [0, 1000]."),
+					"y1":    coordSchema("Start Y coordinate in [0, 1000]."),
+					"x2":    coordSchema("End X coordinate in [0, 1000]."),
+					"y2":    coordSchema("End Y coordinate in [0, 1000]."),
 				},
-				PropertyOrdering: []string{"think", "ledger", "x1", "y1", "x2", "y2", "note"},
+				PropertyOrdering: []string{"think", "x1", "y1", "x2", "y2"},
 				Required:         []string{"x1", "y1", "x2", "y2"},
 			},
 		},
 		{
 			Name:        "scroll",
-			Description: "Scroll at normalized [0, 1000] coordinates (dy > 0 scrolls down, dx > 0 scrolls right).",
+			Description: "Scroll at normalized [0, 1000] coordinates (dy > 0 scrolls down, dy < 0 scrolls up, dx > 0 scrolls right, dx < 0 scrolls left).",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
-					"dy":     {Type: "INTEGER", Description: "Vertical scroll delta (dy > 0 down, dy < 0 up)."},
-					"dx":     {Type: "INTEGER", Description: "Horizontal scroll delta (dx > 0 right, dx < 0 left)."},
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"dy":    {Type: "INTEGER", Description: "Vertical scroll delta (dy > 0 down, dy < 0 up)."},
+					"dx":    {Type: "INTEGER", Description: "Horizontal scroll delta (dx > 0 right, dx < 0 left)."},
 				},
-				PropertyOrdering: []string{"think", "ledger", "x", "y", "dy", "dx", "note"},
+				PropertyOrdering: []string{"think", "x", "y", "dy", "dx"},
 				Required:         []string{"x", "y"},
 			},
 		},
 		{
 			Name:        "type_text",
-			Description: "Type literal text into the currently focused element.",
+			Description: "Type literal text into an input field (optionally clicking (x, y) first and setting select_all=true to replace existing text cleanly).",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
 					"think":       thinkSchema(),
-					"ledger":      ledgerSchema(),
+					"x":           coordSchema("Optional normalized X coordinate in [0, 1000] to click/focus before typing."),
+					"y":           coordSchema("Optional normalized Y coordinate in [0, 1000] to click/focus before typing."),
 					"text":        {Type: "STRING", Description: "Literal text string to enter."},
-					"select_all":  {Type: "BOOLEAN", Description: "Select all existing field content before typing."},
+					"select_all":  {Type: "BOOLEAN", Description: "Set true to clear/replace any existing field value before typing."},
 					"press_enter": {Type: "BOOLEAN", Description: "Press Return after typing."},
-					"note":        noteSchema(),
 				},
-				PropertyOrdering: []string{"think", "ledger", "text", "select_all", "press_enter", "note"},
+				PropertyOrdering: []string{"think", "x", "y", "text", "select_all", "press_enter"},
 				Required:         []string{"text"},
 			},
 		},
@@ -265,12 +237,10 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"key":    {Type: "STRING", Description: "Key name or modifier+key combo."},
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"key":   {Type: "STRING", Description: "Key name or modifier+key combo."},
 				},
-				PropertyOrdering: []string{"think", "ledger", "key", "note"},
+				PropertyOrdering: []string{"think", "key"},
 				Required:         []string{"key"},
 			},
 		},
@@ -282,30 +252,26 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
 					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
 					"target": {Type: "STRING", Description: "Application name or window title substring to focus/launch on the virtual display."},
-					"note":   noteSchema(),
 				},
-				PropertyOrdering: []string{"think", "ledger", "target", "note"},
+				PropertyOrdering: []string{"think", "target"},
 				Required:         []string{"target"},
 			},
 		},
 		{
 			Name:        "zoom",
-			Description: "Inspect a 2x high-resolution crop of a [0, 1000] bounding box before fine-grained precision clicks or reading tiny text.",
+			Description: "Inspect a 2x high-resolution crop of a [0, 1000] bounding box stamped with full-screen [0, 1000] X/Y ruler ticks.",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
-					"x1":     coordSchema("Left X coordinate in [0, 1000]."),
-					"y1":     coordSchema("Top Y coordinate in [0, 1000]."),
-					"x2":     coordSchema("Right X coordinate in [0, 1000]."),
-					"y2":     coordSchema("Bottom Y coordinate in [0, 1000]."),
-					"note":   noteSchema(),
+					"think": thinkSchema(),
+					"x1":    coordSchema("Left X coordinate in [0, 1000]."),
+					"y1":    coordSchema("Top Y coordinate in [0, 1000]."),
+					"x2":    coordSchema("Right X coordinate in [0, 1000]."),
+					"y2":    coordSchema("Bottom Y coordinate in [0, 1000]."),
 				},
-				PropertyOrdering: []string{"think", "ledger", "x1", "y1", "x2", "y2", "note"},
+				PropertyOrdering: []string{"think", "x1", "y1", "x2", "y2"},
 				Required:         []string{"x1", "y1", "x2", "y2"},
 			},
 		},
@@ -316,17 +282,15 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think":  thinkSchema(),
-					"ledger": ledgerSchema(),
+					"think": thinkSchema(),
 					"ms": {
 						Type:        "INTEGER",
 						Description: "Duration to wait in milliseconds (400..2500).",
 						Minimum:     numPtr(400),
 						Maximum:     numPtr(2500),
 					},
-					"note": noteSchema(),
 				},
-				PropertyOrdering: []string{"think", "ledger", "ms", "note"},
+				PropertyOrdering: []string{"think", "ms"},
 			},
 		},
 		{
@@ -337,26 +301,23 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
 					"think":    thinkSchema(),
-					"ledger":   ledgerSchema(),
 					"question": {Type: "STRING", Description: "Clear, concise question for the user."},
-					"note":     noteSchema(),
 				},
-				PropertyOrdering: []string{"think", "ledger", "question", "note"},
+				PropertyOrdering: []string{"think", "question"},
 				Required:         []string{"question"},
 			},
 		},
 		{
 			Name:        "done",
-			Description: "Complete the task ONLY when the target outcome is visibly verified on the latest screen frame.",
+			Description: "Complete the task ONLY when the target outcome is visibly verified on the latest screen frame with no error or mismatch banners.",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
 					"think":   thinkSchema(),
-					"ledger":  ledgerSchema(),
 					"summary": {Type: "STRING", Description: "Concise summary of what was accomplished and verified."},
 				},
-				PropertyOrdering: []string{"think", "ledger", "summary"},
+				PropertyOrdering: []string{"think", "summary"},
 				Required:         []string{"summary"},
 			},
 		},

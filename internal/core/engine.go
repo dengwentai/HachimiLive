@@ -17,11 +17,10 @@ import (
 
 const (
 	DefaultBatchAbortDiffThreshold = 0.18
-	maxWorkingMemoryNotes          = 6
-	maxRecentStepEntries           = 4
 	maxAXSnapshotItems             = 60
 	highRiskProbeTimeout           = 250 * time.Millisecond
 	defaultOpenSettleDelay         = 80 * time.Millisecond
+	maxAutoReconnects              = 2
 )
 
 type toolKind int
@@ -54,8 +53,6 @@ type decodedTool struct {
 	text               string
 	waitMs             int
 	think              string
-	note               string
-	ledger             string
 	cursorX            int
 	cursorY            int
 	hasCursor          bool
@@ -102,9 +99,7 @@ type Orchestrator struct {
 	screenW int
 	screenH int
 
-	ledger      string
-	notes       []string
-	recentSteps []string
+	reconnectAttempts int
 
 	pending *pendingApproval
 
@@ -114,6 +109,7 @@ type Orchestrator struct {
 
 	thinkStart         time.Time
 	lastPromptTokens   int
+	lastCachedTokens   int
 	lastResponseTokens int
 	turnVideoFrames    int
 	turnAudioBytesOut  int
@@ -221,6 +217,7 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	o.hasActiveTask = true
 	o.activeTask = trimmed
 	o.pending = nil
+	o.reconnectAttempts = 0
 	o.state = StateThinking
 	o.thinkStart = time.Now()
 	o.turnVideoFrames = 0
@@ -228,13 +225,12 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	if len(jpeg) > 0 {
 		o.recordSentFrameLocked(jpeg)
 	}
-	ledgerSnap := o.ledger
 	stateEv := o.snapshotEventLocked("state")
 	o.mu.Unlock()
 
 	o.deliverEvent(stateEv)
 
-	turnText := formatInstructionPayload(trimmed, axText, ledgerSnap)
+	turnText := formatInstructionPayload(trimmed, axText)
 	if err := sess.SendInitialTurn(ctx, jpeg, turnText); err != nil {
 		o.emitError(err.Error())
 		return err
@@ -263,9 +259,9 @@ func (o *Orchestrator) Steer(instruction string) error {
 	o.hasActiveTask = true
 	o.activeTask = trimmed
 	o.pending = nil
+	o.reconnectAttempts = 0
 	o.state = StateThinking
 	o.thinkStart = time.Now()
-	ledgerSnap := o.ledger
 	steerEv := o.snapshotEventLocked("steered")
 	steerEv.Message = trimmed
 	o.mu.Unlock()
@@ -298,7 +294,7 @@ func (o *Orchestrator) Steer(instruction string) error {
 		o.videoSendMu.Unlock()
 	}
 
-	steerText := formatSteerPayload(trimmed, axText, ledgerSnap)
+	steerText := formatSteerPayload(trimmed, axText)
 	if err := sess.SendRealtimeText(ctx, steerText); err != nil {
 		o.emitError(err.Error())
 		return err
@@ -495,10 +491,9 @@ func (o *Orchestrator) ClearSession() {
 	o.pending = nil
 	o.hasActiveTask = false
 	o.activeTask = ""
-	o.ledger = ""
-	o.notes = nil
-	o.recentSteps = nil
+	o.reconnectAttempts = 0
 	o.lastPromptTokens = 0
+	o.lastCachedTokens = 0
 	o.lastResponseTokens = 0
 	o.turnVideoFrames = 0
 	o.turnAudioBytesOut = 0
@@ -547,20 +542,18 @@ func (o *Orchestrator) RejectHighRisk() {
 		nextState = StateWatching
 	}
 	o.state = nextState
-	ledgerSnap := o.ledger
 	ev := o.snapshotEventLocked("high_risk_rejected")
 	ev.ActionLine = p.highRiskActionLine
 	o.mu.Unlock()
 
 	ctx := context.Background()
 	frame, _ := o.captureFrame(ctx, "latest", nil)
-	jpeg := latestFrameBytes(frame)
+	jpegs := nonEmptyFrames(frame)
 	axText := o.captureNormalizedAX(ctx)
 
 	respPayload := map[string]any{
 		"ok":               false,
 		"rejected_by_user": true,
-		"ledger":           ledgerSnap,
 	}
 	if axText != "" {
 		respPayload["ax_snapshot"] = axText
@@ -571,17 +564,17 @@ func (o *Orchestrator) RejectHighRisk() {
 		ID:       p.call.ID,
 		Name:     p.call.Name,
 		Response: respPayload,
-		JPEG:     jpeg,
+		JPEGs:    jpegs,
 	})
 	for _, extra := range p.extraCalls {
-		responses = append(responses, fencedToolResponse(extra, ledgerSnap))
+		responses = append(responses, fencedToolResponse(extra))
 	}
 
 	if p.sess != nil {
-		if len(jpeg) > 0 {
+		if len(jpegs) > 0 {
 			o.mu.Lock()
 			if o.sessionGen == p.sessionGen {
-				o.recordSentFrameLocked(jpeg)
+				o.recordSentFrameLocked(jpegs[len(jpegs)-1])
 			}
 			o.mu.Unlock()
 		}
@@ -617,7 +610,6 @@ func (o *Orchestrator) ResumeFromHuman() {
 	sess := o.session
 	sessGen := o.sessionGen
 	hasTask := o.hasActiveTask
-	ledgerSnap := o.ledger
 	switch {
 	case sess != nil && hasTask:
 		o.state = StateThinking
@@ -655,7 +647,7 @@ func (o *Orchestrator) ResumeFromHuman() {
 
 	if hasTask {
 		axText := o.captureNormalizedAX(ctx)
-		msg := formatSteerPayload("Human completed manual intervention. Inspect the updated display and continue the task.", axText, ledgerSnap)
+		msg := formatSteerPayload("Human completed manual intervention. Inspect the updated display and continue the task.", axText)
 		_ = sess.SendRealtimeText(ctx, msg)
 	}
 }
@@ -947,18 +939,28 @@ func (o *Orchestrator) readSessionLoop(sess LiveSession, sessGen uint64) {
 	}
 
 	var discEv *OrchestratorEvent
+	shouldRecover := false
 	o.mu.Lock()
 	if !o.closed && o.sessionGen == sessGen && o.session == sess {
 		o.session = nil
 		o.sessionHasVideoFrame = false
-		if o.state == StateWatching || o.state == StateConnecting {
-			o.state = StateIdle
+		if o.hasActiveTask && o.state == StateThinking && o.reconnectAttempts < maxAutoReconnects {
+			o.reconnectAttempts++
+			shouldRecover = true
+		} else {
+			if o.state == StateWatching || o.state == StateConnecting || o.state == StateThinking {
+				o.state = StateIdle
+			}
+			e := o.snapshotEventLocked("state")
+			discEv = &e
 		}
-		e := o.snapshotEventLocked("state")
-		discEv = &e
 	}
 	o.mu.Unlock()
 
+	if shouldRecover {
+		o.recoverActiveSession()
+		return
+	}
 	if discEv != nil {
 		o.deliverEvent(*discEv)
 	}
@@ -970,11 +972,22 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		o.mu.Unlock()
 		return false
 	}
-	if ev.PromptTokens > 0 {
-		o.lastPromptTokens = ev.PromptTokens
-	}
-	if ev.ResponseTokens > 0 {
-		o.lastResponseTokens = ev.ResponseTokens
+	var usageEv *OrchestratorEvent
+	if ev.PromptTokens > 0 || ev.ResponseTokens > 0 || ev.CachedTokens > 0 {
+		if ev.PromptTokens > 0 {
+			o.lastPromptTokens = ev.PromptTokens
+		}
+		if ev.CachedTokens > 0 {
+			o.lastCachedTokens = ev.CachedTokens
+		}
+		if ev.ResponseTokens > 0 {
+			o.lastResponseTokens = ev.ResponseTokens
+		}
+		e := o.snapshotEventLocked("usage")
+		e.PromptTokens = o.lastPromptTokens
+		e.CachedTokens = o.lastCachedTokens
+		e.ResponseTokens = o.lastResponseTokens
+		usageEv = &e
 	}
 	var setupEv *OrchestratorEvent
 	if ev.SetupComplete {
@@ -985,6 +998,9 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 
 	if setupEv != nil {
 		o.deliverEvent(*setupEv)
+	}
+	if usageEv != nil {
+		o.deliverEvent(*usageEv)
 	}
 
 	if text := strings.TrimSpace(ev.InputTranscription); text != "" {
@@ -1082,6 +1098,7 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	if ev.Err != nil {
 		var chunkToCancel uint64
 		var errEv *OrchestratorEvent
+		shouldRecover := false
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
 			chunkToCancel = o.cancelInFlightLocked()
@@ -1089,15 +1106,27 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 				o.session = nil
 				o.sessionHasVideoFrame = false
 			}
-			if o.state != StateHumanActive {
-				o.state = StateIdle
+			if o.hasActiveTask && (o.state == StateThinking || o.state == StateActing) && o.reconnectAttempts < maxAutoReconnects {
+				o.reconnectAttempts++
+				o.frameEpoch++
+				o.state = StateThinking
+				shouldRecover = true
+			} else {
+				if o.state != StateHumanActive {
+					o.state = StateIdle
+				}
+				e := o.snapshotEventLocked("error")
+				e.Message = ev.Err.Error()
+				errEv = &e
 			}
-			e := o.snapshotEventLocked("error")
-			e.Message = ev.Err.Error()
-			errEv = &e
 		}
 		o.mu.Unlock()
 		o.cancelDriverChunk(chunkToCancel)
+		_ = sess.Close()
+		if shouldRecover {
+			go o.recoverActiveSession()
+			return false
+		}
 		if errEv != nil {
 			o.deliverEvent(*errEv)
 		}
@@ -1114,13 +1143,11 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 		return
 	}
 
-	ledgerSnap := o.ledger
-
 	if o.state == StateActing || o.state == StateAwaitingApproval {
 		o.mu.Unlock()
 		resps := make([]LiveToolResponse, len(calls))
 		for i, c := range calls {
-			resps[i] = fencedToolResponse(c, ledgerSnap)
+			resps[i] = fencedToolResponse(c)
 		}
 		_ = sess.SendToolResponses(context.Background(), resps)
 		return
@@ -1130,7 +1157,7 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 		o.mu.Unlock()
 		resps := make([]LiveToolResponse, len(calls))
 		for i, c := range calls {
-			resps[i] = skippedToolResponse(c, "human_control_active", ledgerSnap)
+			resps[i] = skippedToolResponse(c, "human_control_active")
 		}
 		_ = sess.SendToolResponses(context.Background(), resps)
 		return
@@ -1140,7 +1167,7 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 		o.mu.Unlock()
 		resps := make([]LiveToolResponse, len(calls))
 		for i, c := range calls {
-			resps[i] = skippedToolResponse(c, "no_active_task", ledgerSnap)
+			resps[i] = skippedToolResponse(c, "no_active_task")
 		}
 		_ = sess.SendToolResponses(context.Background(), resps)
 		return
@@ -1156,6 +1183,7 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 	epoch := o.frameEpoch
 	o.turn++
 	turn := o.turn
+	o.reconnectAttempts = 0
 	o.state = StateActing
 	if !o.hasActiveTask {
 		o.hasActiveTask = true
@@ -1163,7 +1191,10 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 			o.activeTask = primary.Name
 		}
 	}
-	if o.thinkStart.IsZero() {
+	inferLatencyMs := int64(0)
+	if !o.thinkStart.IsZero() {
+		inferLatencyMs = time.Since(o.thinkStart).Milliseconds()
+	} else {
 		o.thinkStart = time.Now()
 	}
 	actCtx, actCancel := context.WithCancel(context.Background())
@@ -1172,7 +1203,7 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 	screenH := o.screenH
 	o.mu.Unlock()
 
-	go o.executeToolBatch(actCtx, sess, sessGen, epoch, turn, screenW, screenH, primary, extras)
+	go o.executeToolBatch(actCtx, sess, sessGen, epoch, turn, inferLatencyMs, screenW, screenH, primary, extras)
 }
 
 func (o *Orchestrator) executeToolBatch(
@@ -1181,6 +1212,7 @@ func (o *Orchestrator) executeToolBatch(
 	sessGen uint64,
 	epoch uint64,
 	turn int,
+	inferLatencyMs int64,
 	screenW int,
 	screenH int,
 	primary LiveToolCall,
@@ -1196,12 +1228,6 @@ func (o *Orchestrator) executeToolBatch(
 		o.mu.Unlock()
 		return
 	}
-	if dec.ledger != "" {
-		o.ledger = dec.ledger
-	}
-	if dec.note != "" {
-		o.appendNoteLocked(dec.note)
-	}
 	var thoughtEv *OrchestratorEvent
 	if dec.think != "" {
 		e := o.snapshotEventLocked("thought")
@@ -1212,7 +1238,6 @@ func (o *Orchestrator) executeToolBatch(
 	}
 	var parsedEv *OrchestratorEvent
 	if decErr == nil {
-		o.appendRecentStepLocked(turn, dec.actionLine, dec.think)
 		e := o.snapshotEventLocked("action_parsed")
 		e.Turn = turn
 		e.ActionLine = dec.actionLine
@@ -1222,7 +1247,6 @@ func (o *Orchestrator) executeToolBatch(
 		e.HasCursor = dec.hasCursor
 		parsedEv = &e
 	}
-	ledgerSnap := o.ledger
 	o.mu.Unlock()
 
 	if thoughtEv != nil {
@@ -1234,12 +1258,12 @@ func (o *Orchestrator) executeToolBatch(
 
 	if decErr != nil {
 		frame, _ := o.captureFrame(ctx, "latest", nil)
-		jpeg := latestFrameBytes(frame)
-		resp := o.buildResponseMap(ctx, map[string]any{
+		jpegs := nonEmptyFrames(frame)
+		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
 			"ok":    false,
 			"error": decErr.Error(),
-		}, frame.Status, epoch)
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, jpeg, resp, StateThinking, nil)
+		}, frame.Status, true)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 		return
 	}
 
@@ -1271,7 +1295,7 @@ func (o *Orchestrator) executeToolBatch(
 
 	switch dec.kind {
 	case toolKindActions, toolKindBatch:
-		o.runDriverChunkTool(ctx, sess, sessGen, epoch, turn, primary, extras, dec, false)
+		o.runDriverChunkTool(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, false)
 
 	case toolKindZoom:
 		frame, err := o.captureFrame(ctx, "zoom", &dec.zoomBox)
@@ -1279,11 +1303,13 @@ func (o *Orchestrator) executeToolBatch(
 			return
 		}
 		rawJPEG := latestFrameBytes(frame)
-		outJPEG := rawJPEG
+		var outJPEGs [][]byte
 		if len(rawJPEG) > 0 {
+			outJPEG := rawJPEG
 			if stamped, stampErr := StampZoomRuler(rawJPEG, dec.normX1, dec.normY1, dec.normX2, dec.normY2); stampErr == nil && len(stamped) > 0 {
 				outJPEG = stamped
 			}
+			outJPEGs = [][]byte{outJPEG}
 		}
 		fields := map[string]any{
 			"ok": err == nil,
@@ -1293,32 +1319,24 @@ func (o *Orchestrator) executeToolBatch(
 				"x2": int(dec.normX2),
 				"y2": int(dec.normY2),
 			},
-			"note_coord_space": "Zoomed 2x preview returned; keep all subsequent tool coordinates in full-screen [0, 1000] space.",
 		}
 		if err != nil {
 			fields["error"] = err.Error()
 		}
-		resp := o.buildResponseMap(ctx, fields, frame.Status, epoch)
+		resp := o.buildResponseMap(ctx, sessGen, fields, frame.Status, false)
 		postEv := &OrchestratorEvent{
 			Type:        "zoom",
 			Turn:        turn,
 			ActionLine:  dec.actionLine,
 			FrameStatus: frame.Status,
 		}
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, outJPEG, resp, StateThinking, postEv)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, outJPEGs, resp, StateThinking, postEv)
 
 	case toolKindPointAt:
-		frame, _ := o.captureFrame(ctx, "latest", nil)
-		if ctx.Err() != nil {
-			return
-		}
-		jpeg := latestFrameBytes(frame)
-		resp := o.buildResponseMap(ctx, map[string]any{
-			"ok":            true,
-			"cursor_x_norm": int(dec.pointNormX),
-			"cursor_y_norm": int(dec.pointNormY),
-			"label":         dec.text,
-		}, frame.Status, epoch)
+		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
+			"ok":    true,
+			"label": dec.text,
+		}, "", false)
 		postEv := &OrchestratorEvent{
 			Type:       "point_at",
 			Turn:       turn,
@@ -1328,16 +1346,16 @@ func (o *Orchestrator) executeToolBatch(
 			HasCursor:  true,
 			Message:    dec.text,
 		}
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, jpeg, resp, StateThinking, postEv)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StateThinking, postEv)
 
 	case toolKindOpenApp:
 		frame, openFields := o.executeOpenApp(ctx, dec.text)
 		if ctx.Err() != nil || openFields == nil {
 			return
 		}
-		jpeg := latestFrameBytes(frame)
-		resp := o.buildResponseMap(ctx, openFields, frame.Status, epoch)
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, jpeg, resp, StateThinking, nil)
+		jpegs := nonEmptyFrames(frame)
+		resp := o.buildResponseMap(ctx, sessGen, openFields, frame.Status, true)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 
 	case toolKindWaitScreen:
 		if dec.waitMs > 0 && !sleepWithContext(ctx, time.Duration(dec.waitMs)*time.Millisecond) {
@@ -1347,23 +1365,19 @@ func (o *Orchestrator) executeToolBatch(
 		if ctx.Err() != nil {
 			return
 		}
-		jpeg := latestFrameBytes(frame)
-		resp := o.buildResponseMap(ctx, map[string]any{
+		jpegs := nonEmptyFrames(frame)
+		includeAX := frame.Status != FrameNoChange
+		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
 			"ok":        true,
 			"waited_ms": dec.waitMs,
-		}, frame.Status, epoch)
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, jpeg, resp, StateWatching, nil)
+		}, frame.Status, includeAX)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateWatching, nil)
 
 	case toolKindAskUser:
-		frame, _ := o.captureFrame(ctx, "latest", nil)
-		if ctx.Err() != nil {
-			return
-		}
-		jpeg := latestFrameBytes(frame)
-		resp := o.buildResponseMap(ctx, map[string]any{
+		resp := map[string]any{
 			"ok":     true,
 			"status": "awaiting_user_reply",
-		}, frame.Status, epoch)
+		}
 		postEv := &OrchestratorEvent{
 			Type:           "ask",
 			Turn:           turn,
@@ -1371,12 +1385,11 @@ func (o *Orchestrator) executeToolBatch(
 			TranscriptRole: "agent",
 			Message:        dec.text,
 		}
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, jpeg, resp, StatePaused, postEv)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StatePaused, postEv)
 
 	case toolKindDone:
 		resp := map[string]any{
-			"ok":     true,
-			"ledger": ledgerSnap,
+			"ok": true,
 		}
 		postEv := &OrchestratorEvent{
 			Type:       "done",
@@ -1384,7 +1397,7 @@ func (o *Orchestrator) executeToolBatch(
 			ActionLine: dec.actionLine,
 			Message:    dec.text,
 		}
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StateIdle, postEv)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StateIdle, postEv)
 	}
 }
 
@@ -1394,17 +1407,18 @@ func (o *Orchestrator) runDriverChunkTool(
 	sessGen uint64,
 	epoch uint64,
 	turn int,
+	inferLatencyMs int64,
 	primary LiveToolCall,
 	extras []LiveToolCall,
 	dec decodedTool,
 	approved bool,
 ) {
 	if o.driver == nil {
-		resp := o.buildResponseMap(ctx, map[string]any{
+		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
 			"ok":    false,
 			"error": "action_driver_unavailable",
-		}, FrameStatic, epoch)
-		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StateThinking, nil)
+		}, FrameStatic, false)
+		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StateThinking, nil)
 		return
 	}
 
@@ -1456,13 +1470,13 @@ func (o *Orchestrator) runDriverChunkTool(
 	}
 
 	frame := res.Frame
-	jpeg := latestFrameBytes(frame)
-	if len(jpeg) == 0 && ctx.Err() == nil {
+	jpegs := nonEmptyFrames(frame)
+	if len(jpegs) == 0 && ctx.Err() == nil {
 		if fallbackFrame, capErr := o.captureFrame(ctx, "latest", nil); capErr == nil {
 			if frame.Status == "" {
 				frame.Status = fallbackFrame.Status
 			}
-			jpeg = latestFrameBytes(fallbackFrame)
+			jpegs = nonEmptyFrames(fallbackFrame)
 		}
 	}
 	if frame.Status == "" {
@@ -1470,19 +1484,21 @@ func (o *Orchestrator) runDriverChunkTool(
 	}
 
 	fields := map[string]any{
-		"ok":             err == nil,
-		"executed_count": res.ExecutedCount,
-		"aborted_reason": res.AbortedReason,
+		"ok": err == nil,
 	}
-	if res.LayerUsed != "" {
-		fields["layer_used"] = res.LayerUsed
+	if dec.kind == toolKindBatch || res.AbortedReason != "" {
+		fields["executed_count"] = res.ExecutedCount
+	}
+	if res.AbortedReason != "" {
+		fields["aborted_reason"] = res.AbortedReason
 	}
 	if err != nil {
 		fields["error"] = err.Error()
 	}
 
-	resp := o.buildResponseMap(ctx, fields, frame.Status, epoch)
-	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, primary, extras, dec, frame, jpeg, resp, StateThinking, nil)
+	includeAX := frame.Status != FrameNoChange
+	resp := o.buildResponseMap(ctx, sessGen, fields, frame.Status, includeAX)
+	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 }
 
 func (o *Orchestrator) executeApprovedPending(ctx context.Context, epoch uint64, p *pendingApproval) {
@@ -1505,7 +1521,7 @@ func (o *Orchestrator) executeApprovedPending(ctx context.Context, epoch uint64,
 	}
 	o.deliverEvent(*execEv)
 
-	o.runDriverChunkTool(ctx, p.sess, p.sessionGen, epoch, p.turn, p.call, p.extraCalls, p.decoded, true)
+	o.runDriverChunkTool(ctx, p.sess, p.sessionGen, epoch, p.turn, 0, p.call, p.extraCalls, p.decoded, true)
 }
 
 func (o *Orchestrator) parkForHighRiskApproval(
@@ -1561,11 +1577,12 @@ func (o *Orchestrator) finishToolTurn(
 	sessGen uint64,
 	epoch uint64,
 	turn int,
+	inferLatencyMs int64,
 	primary LiveToolCall,
 	extras []LiveToolCall,
 	dec decodedTool,
 	frame FrameBundle,
-	jpeg []byte,
+	jpegs [][]byte,
 	respMap map[string]any,
 	nextState ControlState,
 	postEv *OrchestratorEvent,
@@ -1575,11 +1592,11 @@ func (o *Orchestrator) finishToolTurn(
 		o.mu.Unlock()
 		return
 	}
-	if len(jpeg) > 0 {
-		o.recordSentFrameLocked(jpeg)
+	for _, jpg := range jpegs {
+		if len(jpg) > 0 {
+			o.recordSentFrameLocked(jpg)
+		}
 	}
-	ledgerSnap := o.ledger
-	respMap["ledger"] = ledgerSnap
 	o.mu.Unlock()
 
 	responses := make([]LiveToolResponse, 0, 1+len(extras))
@@ -1587,10 +1604,10 @@ func (o *Orchestrator) finishToolTurn(
 		ID:       primary.ID,
 		Name:     primary.Name,
 		Response: respMap,
-		JPEG:     jpeg,
+		JPEGs:    jpegs,
 	})
 	for _, extra := range extras {
-		responses = append(responses, fencedToolResponse(extra, ledgerSnap))
+		responses = append(responses, fencedToolResponse(extra))
 	}
 
 	sendErr := sess.SendToolResponses(ctx, responses)
@@ -1605,15 +1622,19 @@ func (o *Orchestrator) finishToolTurn(
 		return
 	}
 	o.actCancel = nil
-	latencyMs := int64(0)
-	if !o.thinkStart.IsZero() {
+	latencyMs := inferLatencyMs
+	if latencyMs <= 0 && !o.thinkStart.IsZero() {
 		latencyMs = time.Since(o.thinkStart).Milliseconds()
 	}
 	promptToks := o.lastPromptTokens
+	cachedToks := o.lastCachedTokens
 	respToks := o.lastResponseTokens
 	videoFrames := o.turnVideoFrames
 	audioBytes := o.turnAudioBytesOut
 
+	o.lastPromptTokens = 0
+	o.lastCachedTokens = 0
+	o.lastResponseTokens = 0
 	o.turnVideoFrames = 0
 	o.turnAudioBytesOut = 0
 	o.thinkStart = time.Now()
@@ -1634,6 +1655,7 @@ func (o *Orchestrator) finishToolTurn(
 	cd.HasCursor = dec.hasCursor
 	cd.LatencyMs = latencyMs
 	cd.PromptTokens = promptToks
+	cd.CachedTokens = cachedToks
 	cd.ResponseTokens = respToks
 	cd.VideoFrames = videoFrames
 	cd.AudioBytesOut = audioBytes
@@ -1664,6 +1686,21 @@ func (o *Orchestrator) finishToolTurn(
 	}
 
 	if sendErr != nil {
+		if o.hasActiveTask && dec.kind != toolKindDone && dec.kind != toolKindAskUser && o.reconnectAttempts < maxAutoReconnects {
+			o.reconnectAttempts++
+			if o.session == sess {
+				o.session = nil
+				o.sessionHasVideoFrame = false
+			}
+			o.state = StateThinking
+			o.mu.Unlock()
+			_ = sess.Close()
+			if chunkDoneEv != nil {
+				o.deliverEvent(*chunkDoneEv)
+			}
+			go o.recoverActiveSession()
+			return
+		}
 		ee := o.snapshotEventLocked("error")
 		ee.Message = sendErr.Error()
 		errEv = &ee
@@ -1727,29 +1764,19 @@ func formatElementHighRiskReason(title, desc, role string) string {
 	}
 }
 
-func (o *Orchestrator) buildResponseMap(ctx context.Context, base map[string]any, status FrameStatus, epoch uint64) map[string]any {
-	out := make(map[string]any, len(base)+6)
+func (o *Orchestrator) buildResponseMap(ctx context.Context, _ uint64, base map[string]any, status FrameStatus, includeAX bool) map[string]any {
+	out := make(map[string]any, len(base)+2)
 	for k, v := range base {
 		out[k] = v
 	}
 	if status != "" {
 		out["frame_status"] = string(status)
 	}
-	out["frame_epoch"] = epoch
-
-	if axText := o.captureNormalizedAX(ctx); axText != "" {
-		out["ax_snapshot"] = axText
+	if includeAX {
+		if axText := o.captureNormalizedAX(ctx); axText != "" {
+			out["ax_snapshot"] = axText
+		}
 	}
-
-	o.mu.Lock()
-	out["ledger"] = o.ledger
-	if len(o.notes) > 0 {
-		out["notes"] = append([]string(nil), o.notes...)
-	}
-	if len(o.recentSteps) > 0 {
-		out["recent_steps"] = append([]string(nil), o.recentSteps...)
-	}
-	o.mu.Unlock()
 	return out
 }
 
@@ -1800,28 +1827,6 @@ func (o *Orchestrator) recordSentFrameLocked(jpeg []byte) {
 	o.lastWatchTime = time.Now()
 }
 
-func (o *Orchestrator) appendNoteLocked(note string) {
-	trimmed := strings.TrimSpace(note)
-	if trimmed == "" {
-		return
-	}
-	o.notes = append(o.notes, trimmed)
-	if len(o.notes) > maxWorkingMemoryNotes {
-		o.notes = append([]string(nil), o.notes[len(o.notes)-maxWorkingMemoryNotes:]...)
-	}
-}
-
-func (o *Orchestrator) appendRecentStepLocked(turn int, actionLine, think string) {
-	entry := fmt.Sprintf("#%d %s", turn, actionLine)
-	if t := strings.TrimSpace(think); t != "" {
-		entry += " (" + t + ")"
-	}
-	o.recentSteps = append(o.recentSteps, entry)
-	if len(o.recentSteps) > maxRecentStepEntries {
-		o.recentSteps = append([]string(nil), o.recentSteps[len(o.recentSteps)-maxRecentStepEntries:]...)
-	}
-}
-
 func (o *Orchestrator) cancelInFlightLocked() uint64 {
 	if o.actCancel != nil {
 		o.actCancel()
@@ -1849,6 +1854,50 @@ func (o *Orchestrator) detachSessionLocked() LiveSession {
 	o.hasWatchHash = false
 	o.lastWatchTime = time.Time{}
 	return sess
+}
+
+func (o *Orchestrator) recoverActiveSession() {
+	ctx := context.Background()
+	sess, sessGen, err := o.ensureSession(ctx)
+	if err != nil {
+		var errEv *OrchestratorEvent
+		o.mu.Lock()
+		if !o.closed {
+			if o.state != StateHumanActive {
+				o.state = StateIdle
+			}
+			e := o.snapshotEventLocked("error")
+			e.Message = err.Error()
+			errEv = &e
+		}
+		o.mu.Unlock()
+		if errEv != nil {
+			o.deliverEvent(*errEv)
+		}
+		return
+	}
+
+	frame, _ := o.captureFrame(ctx, "latest", nil)
+	jpeg := latestFrameBytes(frame)
+	axText := o.captureNormalizedAX(ctx)
+
+	o.mu.Lock()
+	if o.closed || !o.hasActiveTask || o.sessionGen != sessGen || o.session != sess {
+		o.mu.Unlock()
+		return
+	}
+	o.state = StateThinking
+	o.thinkStart = time.Now()
+	if len(jpeg) > 0 {
+		o.recordSentFrameLocked(jpeg)
+	}
+	taskSnap := o.activeTask
+	o.mu.Unlock()
+
+	payload := formatInstructionPayload("Session reconnected. Continue from current screen: "+taskSnap, axText)
+	if sendErr := sess.SendInitialTurn(ctx, jpeg, payload); sendErr != nil {
+		o.emitError(sendErr.Error())
+	}
 }
 
 func (o *Orchestrator) snapshotEventLocked(eventType string) OrchestratorEvent {
@@ -1879,19 +1928,28 @@ func (o *Orchestrator) deliverEvent(ev OrchestratorEvent) {
 	}
 }
 
-func fencedToolResponse(call LiveToolCall, ledger string) LiveToolResponse {
-	return skippedToolResponse(call, "fenced_inspect_updated_frame", ledger)
+func fencedToolResponse(call LiveToolCall) LiveToolResponse {
+	return skippedToolResponse(call, "fenced_inspect_updated_frame")
 }
 
-func skippedToolResponse(call LiveToolCall, reason, ledger string) LiveToolResponse {
+func skippedToolResponse(call LiveToolCall, reason string) LiveToolResponse {
 	return LiveToolResponse{
 		ID:   call.ID,
 		Name: call.Name,
 		Response: map[string]any{
 			"skipped": reason,
-			"ledger":  ledger,
 		},
 	}
+}
+
+func nonEmptyFrames(frame FrameBundle) [][]byte {
+	var out [][]byte
+	for _, b := range frame.PNGs {
+		if len(b) > 0 {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 func latestFrameBytes(frame FrameBundle) []byte {
@@ -1903,14 +1961,10 @@ func latestFrameBytes(frame FrameBundle) []byte {
 	return nil
 }
 
-func formatInstructionPayload(instruction, axText, ledger string) string {
+func formatInstructionPayload(instruction, axText string) string {
 	var b strings.Builder
 	b.WriteString("Task: ")
 	b.WriteString(instruction)
-	if strings.TrimSpace(ledger) != "" {
-		b.WriteString("\nLedger: ")
-		b.WriteString(ledger)
-	}
 	if strings.TrimSpace(axText) != "" {
 		b.WriteByte('\n')
 		b.WriteString(axText)
@@ -1918,14 +1972,10 @@ func formatInstructionPayload(instruction, axText, ledger string) string {
 	return b.String()
 }
 
-func formatSteerPayload(instruction, axText, ledger string) string {
+func formatSteerPayload(instruction, axText string) string {
 	var b strings.Builder
 	b.WriteString("[USER STEER / BARGE-IN] ")
 	b.WriteString(instruction)
-	if strings.TrimSpace(ledger) != "" {
-		b.WriteString("\nLedger: ")
-		b.WriteString(ledger)
-	}
 	if strings.TrimSpace(axText) != "" {
 		b.WriteByte('\n')
 		b.WriteString(axText)
@@ -1944,13 +1994,9 @@ func decodeToolCall(call LiveToolCall, screenW, screenH int) (decodedTool, error
 	name := strings.ToLower(strings.TrimSpace(call.Name))
 	args := call.Args
 	think := firstStringArg(args, "think", "note")
-	note := firstStringArg(args, "note", "think")
-	ledger := strings.TrimSpace(firstStringArg(args, "ledger"))
 
 	base := decodedTool{
-		think:  think,
-		note:   note,
-		ledger: ledger,
+		think: think,
 	}
 
 	switch name {
@@ -2189,7 +2235,7 @@ func decodeStepActions(verb string, args map[string]any, screenW, screenH int, n
 			}
 		}
 		if boolArg(args, "select_all") {
-			acts = append(acts, Action{A: "key", K: selectAllCombo()})
+			acts = append(acts, Action{A: "key", K: selectAllCombo()}, Action{A: "key", K: "Backspace"})
 		}
 		acts = append(acts, Action{A: "type", T: text, Note: note})
 		if boolArg(args, "press_enter") {

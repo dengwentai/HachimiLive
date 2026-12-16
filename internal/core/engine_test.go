@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"io"
 	"runtime"
 	"strings"
 	"sync"
@@ -423,13 +424,18 @@ func TestClickTypeSelectAllCausalToolResponseAndDone(t *testing.T) {
 	sess.mu.Lock()
 	resp1 := sess.toolResps[0][0]
 	sess.mu.Unlock()
-	if string(resp1.JPEG) != "post-click-jpeg" {
-		t.Fatalf("resp1 JPEG = %q, want post-click-jpeg", string(resp1.JPEG))
+	if len(resp1.JPEGs) != 1 || string(resp1.JPEGs[0]) != "post-click-jpeg" {
+		t.Fatalf("resp1 JPEGs = %q, want [post-click-jpeg]", resp1.JPEGs)
 	}
 	axResp, _ := resp1.Response["ax_snapshot"].(string)
 	if !strings.Contains(axResp, `(500,250)`) {
-		t.Fatalf("expected normalized AX snapshot in tool response, got %q", axResp)
+		t.Fatalf("expected normalized AX snapshot on changed frame resp1, got %q", axResp)
 	}
+	drv.mu.Lock()
+	drv.axSnap = AXSnapshot{
+		Items: []AXItem{{Key: "search-filled", Line: `textbox "Search" val="HachimiLive" (640,200)`}},
+	}
+	drv.mu.Unlock()
 
 	sess.eventsCh <- LiveServerEvent{
 		ToolCalls: []LiveToolCall{{
@@ -453,19 +459,23 @@ func TestClickTypeSelectAllCausalToolResponseAndDone(t *testing.T) {
 	drv.mu.Lock()
 	typeActions := drv.chunks[1].Actions
 	drv.mu.Unlock()
-	if len(typeActions) != 3 ||
+	if len(typeActions) != 4 ||
 		typeActions[0].A != "key" || typeActions[0].K != wantSelectAll ||
-		typeActions[1].A != "type" || typeActions[1].T != "HachimiLive" ||
-		typeActions[2].A != "key" || typeActions[2].K != "Return" {
+		typeActions[1].A != "key" || typeActions[1].K != "Backspace" ||
+		typeActions[2].A != "type" || typeActions[2].T != "HachimiLive" ||
+		typeActions[3].A != "key" || typeActions[3].K != "Return" {
 		t.Fatalf("unexpected type_text chunk actions: %+v", typeActions)
 	}
 
 	sess.mu.Lock()
 	resp2 := sess.toolResps[1][0]
 	sess.mu.Unlock()
-	notes, _ := resp2.Response["notes"].([]string)
-	if len(notes) != 2 || notes[0] != "focus search input" || notes[1] != "replace text and submit" {
-		t.Fatalf("unexpected rolling working-memory notes: %+v", notes)
+	axDelta, _ := resp2.Response["ax_snapshot"].(string)
+	if !strings.Contains(axDelta, `val="HachimiLive"`) || !strings.Contains(axDelta, `(500,250)`) {
+		t.Fatalf("expected delta-emitted normalized AX snapshot when AX changed, got %q", axDelta)
+	}
+	if _, hasNotes := resp2.Response["notes"]; hasNotes {
+		t.Fatalf("legacy notes array must not be echoed in stream-native tool response: %+v", resp2.Response)
 	}
 
 	sess.eventsCh <- LiveServerEvent{
@@ -721,8 +731,8 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 	sess.mu.Lock()
 	approvedResp := sess.toolResps[0][0]
 	sess.mu.Unlock()
-	if string(approvedResp.JPEG) != "after-approved-delete" {
-		t.Fatalf("approved response JPEG = %q", string(approvedResp.JPEG))
+	if len(approvedResp.JPEGs) != 1 || string(approvedResp.JPEGs[0]) != "after-approved-delete" {
+		t.Fatalf("approved response JPEGs = %q", approvedResp.JPEGs)
 	}
 
 	sess.eventsCh <- LiveServerEvent{
@@ -937,8 +947,8 @@ func TestWarmStartBatchBrakePersistentLedgerPointAtOpenAppAndZoomRuler(t *testin
 	if batchResp["executed_count"] != 2 || batchResp["aborted_reason"] != "diff_threshold_exceeded" {
 		t.Fatalf("batch brake metadata missing: %+v", batchResp)
 	}
-	if batchResp["ledger"] != "rows=1..10; flagged=ID-402" {
-		t.Fatalf("batch ledger missing: %+v", batchResp)
+	if _, hasLedger := batchResp["ledger"]; hasLedger {
+		t.Fatalf("legacy ledger must not exist in stream-native batch response: %+v", batchResp)
 	}
 
 	sess.eventsCh <- LiveServerEvent{
@@ -959,10 +969,10 @@ func TestWarmStartBatchBrakePersistentLedgerPointAtOpenAppAndZoomRuler(t *testin
 	}
 	sess.waitFor(t, "point_at response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
 	sess.mu.Lock()
-	ptResp := sess.toolResps[1][0].Response
+	ptResp := sess.toolResps[1][0]
 	sess.mu.Unlock()
-	if ptResp["ledger"] != "rows=1..10; flagged=ID-402" {
-		t.Fatalf("persistent ledger dropped on point_at response: %+v", ptResp)
+	if len(ptResp.JPEGs) != 0 {
+		t.Fatalf("point_at must not re-upload duplicate screen JPEG, got %d frames", len(ptResp.JPEGs))
 	}
 
 	sess.eventsCh <- LiveServerEvent{
@@ -1016,15 +1026,11 @@ func TestWarmStartBatchBrakePersistentLedgerPointAtOpenAppAndZoomRuler(t *testin
 	sess.mu.Lock()
 	zoomToolResp := sess.toolResps[3][0]
 	sess.mu.Unlock()
-	if zoomToolResp.Response["ledger"] != "rows=1..10; flagged=ID-402" {
-		t.Fatalf("persistent ledger dropped on zoom response: %+v", zoomToolResp.Response)
-	}
-	coordSpaceNote, _ := zoomToolResp.Response["note_coord_space"].(string)
-	if !strings.Contains(coordSpaceNote, "[0, 1000]") {
-		t.Fatalf("missing note_coord_space in zoom response: %q", coordSpaceNote)
+	if len(zoomToolResp.JPEGs) != 1 {
+		t.Fatalf("expected 1 stamped zoom JPEG, got %d", len(zoomToolResp.JPEGs))
 	}
 
-	decodedZoom, err := jpeg.Decode(bytes.NewReader(zoomToolResp.JPEG))
+	decodedZoom, err := jpeg.Decode(bytes.NewReader(zoomToolResp.JPEGs[0]))
 	if err != nil {
 		t.Fatalf("stamped zoom JPEG failed to decode: %v", err)
 	}
@@ -1155,4 +1161,161 @@ func TestLifecycleAskUserHumanTakeoverOpenLaunchAndSilentAudioMetrics(t *testing
 		t.Fatalf("after ClearSession: connected=%v state=%s", orch.LiveConnected(), orch.State())
 	}
 }
+
+func TestSessionEOFAutoRecoversMidTask(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, LiveConfig{
+		Model: DefaultLiveModel,
+		Mode:  LiveModeSilent,
+	}, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Audit matrix and certify"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess1 := dialer.latestSession()
+	sess1.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "c-1",
+			Name: "scroll",
+			Args: map[string]any{
+				"think":  "scan top rows",
+				"ledger": "eu-west: ACCT-108",
+				"x":      500,
+				"y":      500,
+				"dx":     600,
+			},
+		}},
+	}
+	sess1.waitFor(t, "scroll tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	sess1.eventsCh <- LiveServerEvent{Err: io.EOF}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for dialer.count() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dialer.count() != 2 {
+		t.Fatalf("expected auto-reconnect dial count = 2, got %d", dialer.count())
+	}
+	sess2 := dialer.latestSession()
+	sess2.waitFor(t, "resumed initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess2.mu.Lock()
+	resumeText := sess2.initialTurns[0].Text
+	sess2.mu.Unlock()
+	if !strings.Contains(resumeText, "Audit matrix and certify") {
+		t.Fatalf("resumed turn missing task: %s", resumeText)
+	}
+
+	sess2.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "c-2",
+			Name: "done",
+			Args: map[string]any{
+				"think":   "verified",
+				"summary": "Audit certified after transparent reconnect",
+			},
+		}},
+	}
+	doneEv := collector.waitForType(t, "done")
+	if doneEv.Message != "Audit certified after transparent reconnect" {
+		t.Fatalf("unexpected done message: %q", doneEv.Message)
+	}
+	collector.mu.Lock()
+	for _, ev := range collector.events {
+		if ev.Type == "error" {
+			collector.mu.Unlock()
+			t.Fatalf("expected zero error events during transparent EOF recovery, got %+v", ev)
+		}
+	}
+	collector.mu.Unlock()
+}
+
+func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Click canvas and watch transient toast"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+
+	drv.mu.Lock()
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: 1,
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameNoChange,
+				PNGs:   [][]byte{[]byte("duplicate-unchanged-frame")},
+			},
+		}, nil
+	}
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "nc-1",
+			Name: "click",
+			Args: map[string]any{"x": 100, "y": 100},
+		}},
+	}
+	sess.waitFor(t, "NO_CHANGE response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	sess.mu.Lock()
+	ncResp := sess.toolResps[0][0]
+	sess.mu.Unlock()
+	if len(ncResp.JPEGs) != 1 {
+		t.Fatalf("NO_CHANGE must still attach causal frame for attention-head grounding, got %d", len(ncResp.JPEGs))
+	}
+	if _, hasAX := ncResp.Response["ax_snapshot"]; hasAX {
+		t.Fatalf("NO_CHANGE must omit ax_snapshot, got %+v", ncResp.Response)
+	}
+	if _, hasHint := ncResp.Response["hint"]; hasHint {
+		t.Fatalf("NO_CHANGE must report raw physical status without heuristic prose hints, got %+v", ncResp.Response)
+	}
+
+	drv.mu.Lock()
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: 1,
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameTransient,
+				PNGs:   [][]byte{[]byte("toast-peak-frame"), []byte("toast-settled-frame")},
+			},
+		}, nil
+	}
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "tr-2",
+			Name: "click",
+			Args: map[string]any{"x": 500, "y": 500},
+		}},
+	}
+	sess.waitFor(t, "TRANSIENT multi-frame response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+
+	sess.mu.Lock()
+	trResp := sess.toolResps[1][0]
+	sess.mu.Unlock()
+	if len(trResp.JPEGs) != 2 || string(trResp.JPEGs[0]) != "toast-peak-frame" || string(trResp.JPEGs[1]) != "toast-settled-frame" {
+		t.Fatalf("TRANSIENT must deliver both temporal keyframes, got %q", trResp.JPEGs)
+	}
+}
+
+
 

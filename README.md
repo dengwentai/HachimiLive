@@ -5,7 +5,7 @@ HachimiLive is a full-duplex video-stream and voice Computer Use Agent powered b
 ## Architecture
 
 - `internal/live`: Pure Go `BidiGenerateContent` WebSocket session manager with `ContextWindowCompression`, `SessionResumptionUpdate` auto-reconnect, `HTTPS_PROXY` tunneling, concurrent `realtimeInput` (`video`, `audio`, `text`), and multimodal `FunctionResponse.parts`.
-- `internal/core`: Dual-channel state machine (`Idle`, `Connecting`, `Watching`, `Acting`, `AwaitingApproval`, `HumanTakeover`), `[0, 1000]` normalized coordinate mapper, `[0, 1000]` AX snapshot formatter, rolling working-memory scratchpad, single-flight `frameEpoch` fence, and high-risk action guard.
+- `internal/core`: Stream-native state machine (`Idle`, `Connecting`, `Watching`, `Acting`, `AwaitingApproval`, `HumanTakeover`), `[0, 1000]` normalized coordinate mapper, `[0, 1000]` AX snapshot formatter, multi-frame `[onset/peak, latest]` temporal perception, 2× zoom `[0, 1000]` coordinate ruler, single-flight `frameEpoch` fence, and high-risk action guard.
 - `internal/driver`: Cross-platform length-prefixed binary wire driver talking to the native OS display sidecar.
 - `sidecar/windows`: Rust virtual display sidecar (IDD virtual display lifecycle, DXGI/GDI capture, Luma-diff multi-frame settle classifier, COM `IUIAutomation` viewport AX snapshot, popup-safe Win32 `SendInput` executor).
 - `sidecar/macos`: Swift virtual display sidecar (`CGVirtualDisplay`, `ScreenCaptureKit`, Luma-diff settle classifier, `ApplicationServices` AX snapshot, background/CG hybrid executor).
