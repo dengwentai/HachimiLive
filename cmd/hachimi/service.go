@@ -45,17 +45,13 @@ type VddSnapshot struct {
 
 type StatusSnapshot struct {
 	State                string             `json:"state"`
-	ControlState         string             `json:"control_state"`
 	Platform             string             `json:"platform"`
-	HumanControl         bool               `json:"human_control"`
 	DriverReady          bool               `json:"driver_ready"`
 	Display              DisplaySnapshot    `json:"display"`
 	Permissions          PermissionSnapshot `json:"permissions"`
 	AXTrusted            bool               `json:"ax_trusted"`
 	ScreenCaptureGranted bool               `json:"screen_capture_granted"`
-	Models               []core.ModelOption `json:"models"`
-	AvailableModels      []core.ModelOption `json:"available_models"`
-	SelectedModel        string             `json:"selected_model"`
+	Model                string             `json:"model"`
 	LiveConnected        bool               `json:"live_connected"`
 	LiveMode             core.LiveMode      `json:"live_mode"`
 	FrameEpoch           uint64             `json:"frame_epoch"`
@@ -66,27 +62,23 @@ type StatusSnapshot struct {
 }
 
 type HachimiService struct {
-	mu                sync.RWMutex
-	driver            driver.DisplayDriver
-	orch              *core.Orchestrator
-	display           DisplaySnapshot
-	availableModels   []core.ModelOption
-	selectedModel     string
-	userSelectedModel string
-	liveMode          core.LiveMode
-	frameEpoch        uint64
-	hasAPIKey         bool
-	driverReady       bool
-	displayReady      bool
-	humanControl      bool
-	vddInstalled      bool
-	vddInstalling     bool
-	vddLastErr        string
-	configErr         string
-	displayErr        string
-	openSettingsFn    func(string) error
-	installVDDFn      func(context.Context) error
-	vddPollInterval   time.Duration
+	mu              sync.RWMutex
+	driver          driver.DisplayDriver
+	orch            *core.Orchestrator
+	display         DisplaySnapshot
+	liveMode        core.LiveMode
+	frameEpoch      uint64
+	hasAPIKey       bool
+	driverReady     bool
+	displayReady    bool
+	vddInstalled    bool
+	vddInstalling   bool
+	vddLastErr      string
+	configErr       string
+	displayErr      string
+	openSettingsFn  func(string) error
+	installVDDFn    func(context.Context) error
+	vddPollInterval time.Duration
 }
 
 func NewHachimiService(cfg core.LiveConfig) *HachimiService {
@@ -94,10 +86,7 @@ func NewHachimiService(cfg core.LiveConfig) *HachimiService {
 	if mode != core.LiveModeVoice && mode != core.LiveModeSilent {
 		mode = core.LiveModeSilent
 	}
-	defaults := core.DefaultLiveModelOptions()
 	return &HachimiService{
-		availableModels: defaults,
-		selectedModel:   core.CanonicalLiveModel(cfg.Model),
 		liveMode:        mode,
 		hasAPIKey:       strings.TrimSpace(cfg.APIKey) != "",
 		vddInstalled:    detectCachedVDDDriver(),
@@ -143,17 +132,11 @@ func (s *HachimiService) setDriver(drv driver.DisplayDriver, info driver.Display
 func (s *HachimiService) setOrchestrator(orch *core.Orchestrator) {
 	s.mu.Lock()
 	s.orch = orch
-	modelToApply := s.userSelectedModel
-	if modelToApply == "" && s.selectedModel != "" {
-		modelToApply = s.selectedModel
-	}
 	modeToApply := s.liveMode
 	s.mu.Unlock()
 
 	if orch != nil {
-		if modelToApply != "" {
-			orch.SetModel(modelToApply)
-		}
+		orch.SetModel(core.DefaultLiveModel)
 		if modeToApply == core.LiveModeVoice || modeToApply == core.LiveModeSilent {
 			orch.SetLiveMode(modeToApply)
 		}
@@ -175,44 +158,7 @@ func (s *HachimiService) observeEvent(ev core.OrchestratorEvent) {
 	if ev.LiveMode == core.LiveModeSilent || ev.LiveMode == core.LiveModeVoice {
 		s.liveMode = ev.LiveMode
 	}
-	if ev.Model != "" {
-		s.selectedModel = core.CanonicalLiveModel(ev.Model)
-	}
-	if ev.State != "" {
-		s.humanControl = ev.State == core.StateHumanActive
-	}
 	s.mu.Unlock()
-}
-
-func (s *HachimiService) setAvailableModels(models []core.ModelOption) {
-	if len(models) == 0 {
-		models = core.DefaultLiveModelOptions()
-	}
-	copied := make([]core.ModelOption, len(models))
-	copy(copied, models)
-
-	s.mu.Lock()
-	s.availableModels = copied
-	resolved := ""
-	switch {
-	case s.userSelectedModel != "" && containsModelID(copied, s.userSelectedModel):
-		resolved = s.userSelectedModel
-	case s.selectedModel != "" && containsModelID(copied, s.selectedModel):
-		resolved = s.selectedModel
-	case containsModelID(copied, core.DefaultLiveModel):
-		resolved = core.DefaultLiveModel
-	case len(copied) > 0:
-		resolved = copied[0].ID
-	}
-	if resolved != "" {
-		s.selectedModel = resolved
-	}
-	orch := s.orch
-	s.mu.Unlock()
-
-	if orch != nil && resolved != "" {
-		orch.SetModel(resolved)
-	}
 }
 
 func (s *HachimiService) setConfigError(err error) {
@@ -246,29 +192,13 @@ func (s *HachimiService) maybeWarmStart() {
 	}
 }
 
-func (s *HachimiService) exitPortalBestEffort() {
-	s.mu.RLock()
-	drv := s.driver
-	s.mu.RUnlock()
-	if drv == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	_ = drv.InjectInput(ctx, driver.HumanInputEvent{Kind: "exit_portal"})
-}
-
 func (s *HachimiService) GetStatus() StatusSnapshot {
 	s.mu.RLock()
 	orch := s.orch
 	display := s.display
-	selectedModel := s.selectedModel
-	availableModels := make([]core.ModelOption, len(s.availableModels))
-	copy(availableModels, s.availableModels)
 	liveMode := s.liveMode
 	frameEpoch := s.frameEpoch
 	driverReady := s.driverReady
-	humanControl := s.humanControl
 	vddInstalled := s.vddInstalled
 	vddInstalling := s.vddInstalling
 	vddLastErr := s.vddLastErr
@@ -276,41 +206,25 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	displayErr := s.displayErr
 	s.mu.RUnlock()
 
-	if selectedModel == "" {
-		selectedModel = core.DefaultLiveModel
-	}
 	if liveMode != core.LiveModeVoice && liveMode != core.LiveModeSilent {
 		liveMode = core.LiveModeSilent
 	}
-	if len(availableModels) == 0 {
-		availableModels = core.DefaultLiveModelOptions()
-	}
 
-	controlState := string(core.StateIdle)
-	orchHuman := false
+	state := string(core.StateIdle)
 	hasActiveTask := false
 	activeTask := ""
 	liveConnected := false
 
 	if orch != nil {
 		if st := orch.State(); st != "" {
-			controlState = string(st)
-			orchHuman = st == core.StateHumanActive
+			state = string(st)
 		}
 		hasActiveTask = orch.HasActiveTask()
 		activeTask = orch.ActiveTaskSummary()
 		liveConnected = orch.LiveConnected()
-		if m := orch.Model(); m != "" {
-			selectedModel = core.CanonicalLiveModel(m)
-		}
 		if lm := orch.LiveMode(); lm == core.LiveModeVoice || lm == core.LiveModeSilent {
 			liveMode = lm
 		}
-	}
-
-	human := humanControl || orchHuman
-	if orch == nil && human {
-		controlState = string(core.StateHumanActive)
 	}
 
 	var combinedErr string
@@ -333,18 +247,14 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	}
 
 	return StatusSnapshot{
-		State:                controlState,
-		ControlState:         controlState,
+		State:                state,
 		Platform:             runtime.GOOS,
-		HumanControl:         human,
 		DriverReady:          driverReady,
 		Display:              display,
 		Permissions:          PermissionSnapshot{ScreenCaptureGranted: display.ScreenCaptureGranted, AXTrusted: display.AXTrusted},
 		AXTrusted:            display.AXTrusted,
 		ScreenCaptureGranted: display.ScreenCaptureGranted,
-		Models:               availableModels,
-		AvailableModels:      availableModels,
-		SelectedModel:        selectedModel,
+		Model:                core.DefaultLiveModel,
 		LiveConnected:        liveConnected,
 		LiveMode:             liveMode,
 		FrameEpoch:           frameEpoch,
@@ -495,56 +405,15 @@ func (s *HachimiService) InstallVirtualDisplay() (StatusSnapshot, error) {
 	return s.GetStatus(), nil
 }
 
-func (s *HachimiService) ListWindows() ([]driver.WindowInfo, error) {
-	s.mu.RLock()
-	drv := s.driver
-	s.mu.RUnlock()
-
-	if drv == nil {
-		return nil, errors.New("display driver not initialized")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	windows, err := drv.ListWindows(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if windows == nil {
-		return []driver.WindowInfo{}, nil
-	}
-	return windows, nil
-}
-
-func (s *HachimiService) MoveWindow(windowID uint32, toVirtual bool) error {
-	s.mu.RLock()
-	drv := s.driver
-	s.mu.RUnlock()
-
-	if drv == nil {
-		return errors.New("display driver not initialized")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-
-	return drv.MoveWindow(ctx, windowID, toVirtual)
-}
-
 func (s *HachimiService) SubmitOrSteer(text string) error {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return errors.New("instruction cannot be empty")
 	}
-	s.mu.Lock()
-	orch := s.orch
+	orch := s.orchestrator()
 	if orch == nil {
-		s.mu.Unlock()
 		return errors.New("orchestrator not initialized")
 	}
-	s.humanControl = false
-	s.mu.Unlock()
-
-	s.exitPortalBestEffort()
 	_, err := orch.SubmitOrSteer(trimmed)
 	return err
 }
@@ -607,12 +476,7 @@ func (s *HachimiService) SetLiveMode(mode string) (StatusSnapshot, error) {
 }
 
 func (s *HachimiService) StopTask() (StatusSnapshot, error) {
-	s.mu.Lock()
-	orch := s.orch
-	s.humanControl = false
-	s.mu.Unlock()
-
-	s.exitPortalBestEffort()
+	orch := s.orchestrator()
 	if orch != nil {
 		orch.StopTask()
 	}
@@ -620,17 +484,8 @@ func (s *HachimiService) StopTask() (StatusSnapshot, error) {
 }
 
 func (s *HachimiService) ClearSession() (StatusSnapshot, error) {
-	s.mu.Lock()
-	orch := s.orch
-	if orch != nil && orch.HasActiveTask() {
-		s.mu.Unlock()
-		return s.GetStatus(), nil
-	}
-	s.humanControl = false
-	s.mu.Unlock()
-
-	s.exitPortalBestEffort()
-	if orch != nil {
+	orch := s.orchestrator()
+	if orch != nil && !orch.HasActiveTask() {
 		orch.ClearSession()
 	}
 	return s.GetStatus(), nil
@@ -654,38 +509,23 @@ func (s *HachimiService) RejectHighRisk() error {
 	return nil
 }
 
-func (s *HachimiService) ToggleHumanControl() (StatusSnapshot, error) {
-	s.mu.Lock()
-	orch := s.orch
-	currentlyHuman := s.humanControl || (orch != nil && orch.State() == core.StateHumanActive)
-	s.humanControl = !currentlyHuman
-	s.mu.Unlock()
-
-	if currentlyHuman {
-		s.exitPortalBestEffort()
-	}
-	if orch != nil {
-		if currentlyHuman {
-			orch.ResumeFromHuman()
-		} else {
-			orch.TakeHumanControl()
-		}
-	}
-	return s.GetStatus(), nil
-}
-
 func (s *HachimiService) InjectInput(ev driver.HumanInputEvent) error {
+	if ev.Kind == "enter_portal" || ev.Kind == "exit_portal" {
+		return nil
+	}
 	s.mu.RLock()
-	human := s.humanControl
 	orch := s.orch
 	drv := s.driver
 	s.mu.RUnlock()
 
-	if ev.Kind != "exit_portal" && !human && (orch == nil || orch.State() != core.StateHumanActive) {
-		return nil
-	}
 	if drv == nil {
 		return errors.New("display driver not initialized")
+	}
+	if orch != nil {
+		st := orch.State()
+		if st == core.StateActing || st == core.StateThinking || st == core.StateAwaitingApproval || orch.HasActiveTask() {
+			return nil
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -694,33 +534,10 @@ func (s *HachimiService) InjectInput(ev driver.HumanInputEvent) error {
 	if err := drv.InjectInput(ctx, ev); err != nil {
 		return err
 	}
-	if orch != nil && ev.Kind != "mouse_move" && ev.Kind != "enter_portal" && ev.Kind != "exit_portal" {
+	if orch != nil && ev.Kind != "mouse_move" {
 		orch.RecordHumanInput()
 	}
 	return nil
-}
-
-func (s *HachimiService) SetModel(modelID string) (StatusSnapshot, error) {
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return s.GetStatus(), errors.New("model ID cannot be empty")
-	}
-	canon := core.CanonicalLiveModel(trimmed)
-
-	s.mu.Lock()
-	if len(s.availableModels) > 0 && !containsModelID(s.availableModels, canon) && !containsModelID(s.availableModels, trimmed) {
-		s.mu.Unlock()
-		return s.GetStatus(), fmt.Errorf("unsupported model %q", modelID)
-	}
-	orch := s.orch
-	s.selectedModel = canon
-	s.userSelectedModel = canon
-	s.mu.Unlock()
-
-	if orch != nil {
-		orch.SetModel(canon)
-	}
-	return s.GetStatus(), nil
 }
 
 func decodeBase64PCM(raw string) ([]byte, error) {
@@ -728,15 +545,6 @@ func decodeBase64PCM(raw string) ([]byte, error) {
 		return pcm, nil
 	}
 	return base64.RawStdEncoding.DecodeString(raw)
-}
-
-func containsModelID(models []core.ModelOption, modelID string) bool {
-	for _, opt := range models {
-		if opt.ID == modelID {
-			return true
-		}
-	}
-	return false
 }
 
 func permissionSettingsDeepLink(kind string) (string, string, error) {

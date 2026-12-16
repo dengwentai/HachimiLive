@@ -6,12 +6,13 @@ use std::thread;
 use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_EXTEND};
-use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, LPARAM, POINTL, RECT};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW,
-    GetMonitorInfoW, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW, DISP_CHANGE_SUCCESSFUL,
-    DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_DISPLAY_SETTINGS_MODE,
-    HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    GetMonitorInfoW, CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW,
+    DISP_CHANGE_SUCCESSFUL, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+    DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -36,6 +37,7 @@ pub struct DisplayTarget {
     pub adapter_string: String,
     pub bounds: RectI32,
     pub work_area: RectI32,
+    pub primary_bounds: RectI32,
     pub primary_work_area: RectI32,
     pub logical_width: i32,
     pub logical_height: i32,
@@ -79,6 +81,51 @@ impl RectI32 {
             && self.top < other.bottom
             && self.bottom > other.top
     }
+
+    pub fn clamp_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let max_x = (self.right - 1).max(self.left);
+        let max_y = (self.bottom - 1).max(self.top);
+        (x.clamp(self.left, max_x), y.clamp(self.top, max_y))
+    }
+}
+
+pub fn compute_diagonal_parking_origin<'a, I>(physical_bounds: I) -> (i32, i32)
+where
+    I: IntoIterator<Item = &'a RectI32>,
+{
+    let mut iter = physical_bounds.into_iter();
+    let Some(first) = iter.next() else {
+        return (0, 0);
+    };
+    let mut max_right = first.right;
+    let mut max_bottom = first.bottom;
+    for r in iter {
+        max_right = max_right.max(r.right);
+        max_bottom = max_bottom.max(r.bottom);
+    }
+    (max_right, max_bottom)
+}
+
+pub fn shares_edge_with_any<'a, I>(virtual_bounds: RectI32, physical_bounds: I) -> bool
+where
+    I: IntoIterator<Item = &'a RectI32>,
+{
+    for r in physical_bounds {
+        if virtual_bounds.intersects(*r) {
+            return true;
+        }
+        let touch_x = virtual_bounds.left == r.right || virtual_bounds.right == r.left;
+        let overlap_y = virtual_bounds.top.max(r.top) < virtual_bounds.bottom.min(r.bottom);
+        if touch_x && overlap_y {
+            return true;
+        }
+        let touch_y = virtual_bounds.top == r.bottom || virtual_bounds.bottom == r.top;
+        let overlap_x = virtual_bounds.left.max(r.left) < virtual_bounds.right.min(r.right);
+        if touch_y && overlap_x {
+            return true;
+        }
+    }
+    false
 }
 
 impl DisplayTarget {
@@ -286,11 +333,12 @@ pub fn discover_target_display(req_w: i32, req_h: i32) -> Result<DisplayTarget, 
         );
     }
 
-    let primary_work_area = candidates
+    let primary_mon = candidates
         .iter()
         .find(|m| m.is_primary)
-        .unwrap_or(&candidates[0])
-        .work_area;
+        .unwrap_or(&candidates[0]);
+    let mut primary_bounds = primary_mon.bounds;
+    let mut primary_work_area = primary_mon.work_area;
 
     let (mut chosen, kind) = if let Some(v) = candidates
         .iter()
@@ -312,18 +360,33 @@ pub fn discover_target_display(req_w: i32, req_h: i32) -> Result<DisplayTarget, 
         )
     };
 
-    if kind == TargetKind::VirtualIdd
-        && (chosen.bounds.width() < req_w || chosen.bounds.height() < req_h
-            || (chosen.bounds.width() != req_w || chosen.bounds.height() != req_h))
-        && try_set_display_resolution(&chosen.device_name, req_w, req_h)
-    {
-        thread::sleep(Duration::from_millis(150));
-        let refreshed = enumerate_monitors();
-        if let Some(updated) = refreshed
-            .into_iter()
-            .find(|m| m.device_name.eq_ignore_ascii_case(&chosen.device_name))
+    if kind == TargetKind::VirtualIdd {
+        let physical_rects: Vec<RectI32> = candidates
+            .iter()
+            .filter(|m| !m.device_name.eq_ignore_ascii_case(&chosen.device_name))
+            .map(|m| m.bounds)
+            .collect();
+        let needs_resize = chosen.bounds.width() != req_w || chosen.bounds.height() != req_h;
+        let needs_reposition =
+            !physical_rects.is_empty() && shares_edge_with_any(chosen.bounds, &physical_rects);
+        let park_origin = (!physical_rects.is_empty())
+            .then(|| compute_diagonal_parking_origin(&physical_rects));
+
+        if (needs_resize || needs_reposition)
+            && configure_virtual_display_geometry(&chosen.device_name, req_w, req_h, park_origin)
         {
-            chosen = updated;
+            thread::sleep(Duration::from_millis(150));
+            let refreshed = enumerate_monitors();
+            if let Some(p) = refreshed.iter().find(|m| m.is_primary) {
+                primary_bounds = p.bounds;
+                primary_work_area = p.work_area;
+            }
+            if let Some(updated) = refreshed
+                .into_iter()
+                .find(|m| m.device_name.eq_ignore_ascii_case(&chosen.device_name))
+            {
+                chosen = updated;
+            }
         }
     }
 
@@ -337,6 +400,7 @@ pub fn discover_target_display(req_w: i32, req_h: i32) -> Result<DisplayTarget, 
         adapter_string: chosen.adapter_string,
         bounds: chosen.bounds,
         work_area: chosen.work_area,
+        primary_bounds,
         primary_work_area,
         logical_width,
         logical_height,
@@ -345,7 +409,12 @@ pub fn discover_target_display(req_w: i32, req_h: i32) -> Result<DisplayTarget, 
     })
 }
 
-fn try_set_display_resolution(device_name: &str, req_w: i32, req_h: i32) -> bool {
+fn configure_virtual_display_geometry(
+    device_name: &str,
+    req_w: i32,
+    req_h: i32,
+    park_origin: Option<(i32, i32)>,
+) -> bool {
     if req_w < 320 || req_h < 240 {
         return false;
     }
@@ -403,7 +472,19 @@ fn try_set_display_resolution(device_name: &str, req_w: i32, req_h: i32) -> bool
             }
         }
 
-        let Some(mut chosen) = exact_match.or(best_larger) else {
+        let mut current = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let fallback_current = EnumDisplaySettingsW(
+            PCWSTR(wide.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut current,
+        )
+        .as_bool()
+        .then_some(current);
+
+        let Some(base_mode) = exact_match.or(best_larger).or(fallback_current) else {
             eprintln!(
                 "[hachimi-display-win] no display mode >= {}x{} enumerated on {}",
                 req_w, req_h, device_name
@@ -411,6 +492,38 @@ fn try_set_display_resolution(device_name: &str, req_w: i32, req_h: i32) -> bool
             return false;
         };
 
+        if let Some((px, py)) = park_origin {
+            let mut positioned = base_mode;
+            positioned.Anonymous1.Anonymous2.dmPosition = POINTL { x: px, y: py };
+            positioned.dmFields =
+                DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY | DM_POSITION;
+            let staged = ChangeDisplaySettingsExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&positioned),
+                None,
+                CDS_UPDATEREGISTRY | CDS_NORESET,
+                None,
+            );
+            if staged == DISP_CHANGE_SUCCESSFUL {
+                let applied =
+                    ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
+                eprintln!(
+                    "[hachimi-display-win] ChangeDisplaySettingsExW({} -> {}x{}@({},{}) {}Hz) status={}",
+                    device_name,
+                    positioned.dmPelsWidth,
+                    positioned.dmPelsHeight,
+                    px,
+                    py,
+                    positioned.dmDisplayFrequency,
+                    applied.0
+                );
+                if applied == DISP_CHANGE_SUCCESSFUL {
+                    return true;
+                }
+            }
+        }
+
+        let mut chosen = base_mode;
         chosen.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
         let status = ChangeDisplaySettingsExW(
             PCWSTR(wide.as_ptr()),
@@ -586,6 +699,12 @@ mod tests {
                 right: 3072,
                 bottom: 1872,
             },
+            primary_bounds: RectI32 {
+                left: 0,
+                top: 0,
+                right: 3072,
+                bottom: 1920,
+            },
             primary_work_area: RectI32 {
                 left: 0,
                 top: 0,
@@ -622,5 +741,33 @@ mod tests {
         assert!(is_virtual_adapter_name("Parsec Virtual Display Adapter"));
         assert!(is_virtual_adapter_name("SudoVDA Adapter"));
         assert!(!is_virtual_adapter_name("NVIDIA GeForce RTX 4090"));
+    }
+
+    #[test]
+    fn diagonal_parking_origin_eliminates_shared_edges() {
+        let primary = RectI32 {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let side_by_side = RectI32 {
+            left: 2560,
+            top: 0,
+            right: 3840,
+            bottom: 800,
+        };
+        assert!(shares_edge_with_any(side_by_side, &[primary]));
+
+        let (px, py) = compute_diagonal_parking_origin(&[primary]);
+        assert_eq!((px, py), (2560, 1440));
+        let parked = RectI32 {
+            left: px,
+            top: py,
+            right: px + 1280,
+            bottom: py + 800,
+        };
+        assert!(!shares_edge_with_any(parked, &[primary]));
+        assert_eq!(primary.clamp_point(2565, 620), (2559, 620));
     }
 }

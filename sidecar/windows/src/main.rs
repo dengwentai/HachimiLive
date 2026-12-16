@@ -178,6 +178,7 @@ impl SidecarServer {
                         if let Ok(mut g) = self.display.lock() {
                             *g = Some(target.clone());
                         }
+                        self.executor.configure_virtual_fence(&target);
                         self.user_placed_on_virtual.store(false, Ordering::SeqCst);
                         let guard_gen = self.startup_guard_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         self.frame_stream.start(target.clone());

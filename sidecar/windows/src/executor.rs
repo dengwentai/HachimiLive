@@ -3,14 +3,14 @@ use crate::capture::{encode_bgra_jpeg, now_ms, CapturedFrame, FrameStream, AGENT
 use crate::classifier::{
     classify, diff_ratio, is_actively_moving, is_wait_settled, should_settle_early, RingFrame,
 };
-use crate::display::DisplayTarget;
+use crate::display::{DisplayTarget, RectI32, TargetKind};
 use crate::wire::{
     CaptureAXSnapshotResult, CaptureResult, ChunkAction, ExecuteChunkParams, ExecuteChunkResult,
     GetElementAtResult, InjectInputParams,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -65,6 +65,18 @@ const DESKTOP_READOBJECTS_MASK: u32 = 0x0001;
 
 static LAST_HUMAN_EVENT_MS: AtomicI64 = AtomicI64::new(0);
 static HELD_MODIFIERS: AtomicU32 = AtomicU32::new(0);
+static VIRTUAL_FENCE_ENABLED: AtomicBool = AtomicBool::new(false);
+static VIRTUAL_FENCE_LEFT: AtomicI32 = AtomicI32::new(0);
+static VIRTUAL_FENCE_TOP: AtomicI32 = AtomicI32::new(0);
+static VIRTUAL_FENCE_RIGHT: AtomicI32 = AtomicI32::new(0);
+static VIRTUAL_FENCE_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static PRIMARY_SAFE_LEFT: AtomicI32 = AtomicI32::new(0);
+static PRIMARY_SAFE_TOP: AtomicI32 = AtomicI32::new(0);
+static PRIMARY_SAFE_RIGHT: AtomicI32 = AtomicI32::new(0);
+static PRIMARY_SAFE_BOTTOM: AtomicI32 = AtomicI32::new(0);
+static LAST_SAFE_CURSOR_X: AtomicI32 = AtomicI32::new(0);
+static LAST_SAFE_CURSOR_Y: AtomicI32 = AtomicI32::new(0);
+static LAST_SAFE_CURSOR_VALID: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ExecLayer {
@@ -168,6 +180,43 @@ impl HybridExecutor {
     pub fn record_observed_frame(&self, frame: RingFrame<CapturedFrame>) {
         if let Ok(mut guard) = self.last_observed.lock() {
             *guard = Some(frame);
+        }
+    }
+
+    pub fn configure_virtual_fence(&self, target: &DisplayTarget) {
+        PRIMARY_SAFE_LEFT.store(target.primary_bounds.left, Ordering::Relaxed);
+        PRIMARY_SAFE_TOP.store(target.primary_bounds.top, Ordering::Relaxed);
+        PRIMARY_SAFE_RIGHT.store(target.primary_bounds.right, Ordering::Relaxed);
+        PRIMARY_SAFE_BOTTOM.store(target.primary_bounds.bottom, Ordering::Relaxed);
+
+        let enable = target.kind == TargetKind::VirtualIdd
+            && target.primary_bounds.width() > 0
+            && target.primary_bounds.height() > 0
+            && !target.bounds.intersects(target.primary_bounds);
+
+        if enable {
+            VIRTUAL_FENCE_LEFT.store(target.bounds.left, Ordering::Relaxed);
+            VIRTUAL_FENCE_TOP.store(target.bounds.top, Ordering::Relaxed);
+            VIRTUAL_FENCE_RIGHT.store(target.bounds.right, Ordering::Relaxed);
+            VIRTUAL_FENCE_BOTTOM.store(target.bounds.bottom, Ordering::Relaxed);
+            VIRTUAL_FENCE_ENABLED.store(true, Ordering::Release);
+
+            if let Some(pt) = get_cursor_pos() {
+                if target.bounds.contains_point(pt.x, pt.y) {
+                    let cx = target.primary_bounds.left + target.primary_bounds.width() / 2;
+                    let cy = target.primary_bounds.top + target.primary_bounds.height() / 2;
+                    LAST_SAFE_CURSOR_X.store(cx, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_Y.store(cy, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_VALID.store(true, Ordering::Release);
+                    set_cursor_pos(POINT { x: cx, y: cy });
+                } else {
+                    LAST_SAFE_CURSOR_X.store(pt.x, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_Y.store(pt.y, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_VALID.store(true, Ordering::Release);
+                }
+            }
+        } else {
+            VIRTUAL_FENCE_ENABLED.store(false, Ordering::Release);
         }
     }
 
@@ -732,11 +781,11 @@ impl HybridExecutor {
             "hover" => {
                 let (sx, sy) = target.local_to_screen(act.x.unwrap_or(0.0), act.y.unwrap_or(0.0));
                 self.wait_for_human_idle(human_idle_ms);
-                if is_last {
+                let _ = is_last;
+                with_saved_cursor(|| {
                     send_mouse_move(sx, sy);
-                } else {
-                    with_saved_cursor(|| send_mouse_move(sx, sy));
-                }
+                    thread::sleep(Duration::from_millis(24));
+                });
                 ok_layer(ExecLayer::Cg, false)
             }
             "drag" => {
@@ -851,7 +900,7 @@ impl HybridExecutor {
                 thread::sleep(Duration::from_millis(12));
                 if let Ok(mut g) = self.drag_saved.lock() {
                     if let Some((pt, fg)) = g.take() {
-                        set_cursor_pos(pt);
+                        set_cursor_pos(sanitize_restored_cursor(pt));
                         restore_foreground_hwnd(fg);
                     }
                 }
@@ -1071,11 +1120,110 @@ fn control_type_name(id: i32) -> &'static str {
     }
 }
 
+pub fn resolve_fenced_human_cursor(
+    pt_x: i32,
+    pt_y: i32,
+    virtual_rect: RectI32,
+    primary_rect: RectI32,
+    last_safe: Option<(i32, i32)>,
+) -> Option<(i32, i32)> {
+    if !virtual_rect.contains_point(pt_x, pt_y) {
+        return None;
+    }
+    if let Some((lx, ly)) = last_safe {
+        if !virtual_rect.contains_point(lx, ly) && !primary_rect.contains_point(lx, ly) {
+            return Some((lx, ly));
+        }
+    }
+    if primary_rect.width() > 0 && primary_rect.height() > 0 {
+        return Some(primary_rect.clamp_point(pt_x, pt_y));
+    }
+    last_safe.filter(|&(lx, ly)| !virtual_rect.contains_point(lx, ly))
+}
+
+pub fn resolve_restored_cursor_point(
+    saved: (i32, i32),
+    fence_enabled: bool,
+    virtual_rect: RectI32,
+    primary_rect: RectI32,
+    last_safe: Option<(i32, i32)>,
+) -> (i32, i32) {
+    if !fence_enabled || !virtual_rect.contains_point(saved.0, saved.1) {
+        return saved;
+    }
+    if let Some((lx, ly)) = last_safe {
+        if !virtual_rect.contains_point(lx, ly) {
+            return (lx, ly);
+        }
+    }
+    if primary_rect.width() > 0 && primary_rect.height() > 0 {
+        return (
+            primary_rect.left + primary_rect.width() / 2,
+            primary_rect.top + primary_rect.height() / 2,
+        );
+    }
+    saved
+}
+
+fn load_fence_snapshot() -> (bool, RectI32, RectI32, Option<(i32, i32)>) {
+    let enabled = VIRTUAL_FENCE_ENABLED.load(Ordering::Acquire);
+    let virtual_rect = RectI32 {
+        left: VIRTUAL_FENCE_LEFT.load(Ordering::Relaxed),
+        top: VIRTUAL_FENCE_TOP.load(Ordering::Relaxed),
+        right: VIRTUAL_FENCE_RIGHT.load(Ordering::Relaxed),
+        bottom: VIRTUAL_FENCE_BOTTOM.load(Ordering::Relaxed),
+    };
+    let primary_rect = RectI32 {
+        left: PRIMARY_SAFE_LEFT.load(Ordering::Relaxed),
+        top: PRIMARY_SAFE_TOP.load(Ordering::Relaxed),
+        right: PRIMARY_SAFE_RIGHT.load(Ordering::Relaxed),
+        bottom: PRIMARY_SAFE_BOTTOM.load(Ordering::Relaxed),
+    };
+    let last_safe = LAST_SAFE_CURSOR_VALID
+        .load(Ordering::Acquire)
+        .then(|| {
+            (
+                LAST_SAFE_CURSOR_X.load(Ordering::Relaxed),
+                LAST_SAFE_CURSOR_Y.load(Ordering::Relaxed),
+            )
+        });
+    (enabled, virtual_rect, primary_rect, last_safe)
+}
+
+fn sanitize_restored_cursor(pt: POINT) -> POINT {
+    let (enabled, virtual_rect, primary_rect, last_safe) = load_fence_snapshot();
+    let (rx, ry) =
+        resolve_restored_cursor_point((pt.x, pt.y), enabled, virtual_rect, primary_rect, last_safe);
+    POINT { x: rx, y: ry }
+}
+
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         if info.dwExtraInfo != HACHIMI_EVENT_TAG && (info.flags & LLMHF_INJECTED) == 0 {
             LAST_HUMAN_EVENT_MS.store(now_ms(), Ordering::Relaxed);
+            let (enabled, virtual_rect, primary_rect, last_safe) = load_fence_snapshot();
+            if enabled {
+                if let Some((cx, cy)) = resolve_fenced_human_cursor(
+                    info.pt.x,
+                    info.pt.y,
+                    virtual_rect,
+                    primary_rect,
+                    last_safe,
+                ) {
+                    LAST_SAFE_CURSOR_X.store(cx, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_Y.store(cy, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_VALID.store(true, Ordering::Release);
+                    set_cursor_pos(POINT { x: cx, y: cy });
+                    if wparam.0 as u32 == WM_MOUSEMOVE {
+                        return LRESULT(1);
+                    }
+                } else {
+                    LAST_SAFE_CURSOR_X.store(info.pt.x, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_Y.store(info.pt.y, Ordering::Relaxed);
+                    LAST_SAFE_CURSOR_VALID.store(true, Ordering::Release);
+                }
+            }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -1288,7 +1436,7 @@ fn with_saved_cursor<F: FnOnce()>(f: F) {
     f();
     thread::sleep(Duration::from_millis(18));
     if let Some(pt) = saved {
-        set_cursor_pos(pt);
+        set_cursor_pos(sanitize_restored_cursor(pt));
     }
 }
 
@@ -1919,5 +2067,53 @@ mod tests {
             }
             assert_ne!(inputs[2].Anonymous.ki.dwFlags.0 & KEYEVENTF_EXTENDEDKEY.0, 0);
         }
+    }
+
+    #[test]
+    fn virtual_fence_clamps_human_cursor_to_primary_edge_and_rescues_stranded_restore() {
+        let primary = RectI32 {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let virtual_mon = RectI32 {
+            left: 2560,
+            top: 0,
+            right: 3840,
+            bottom: 800,
+        };
+
+        assert_eq!(
+            resolve_fenced_human_cursor(1200, 600, virtual_mon, primary, Some((1190, 595))),
+            None
+        );
+        assert_eq!(
+            resolve_fenced_human_cursor(2568, 412, virtual_mon, primary, Some((2559, 405))),
+            Some((2559, 412))
+        );
+        assert_eq!(
+            resolve_fenced_human_cursor(2568, 412, virtual_mon, primary, Some((-400, 300))),
+            Some((-400, 300))
+        );
+
+        assert_eq!(
+            resolve_restored_cursor_point((900, 500), true, virtual_mon, primary, Some((800, 400))),
+            (900, 500)
+        );
+        assert_eq!(
+            resolve_restored_cursor_point(
+                (3000, 350),
+                true,
+                virtual_mon,
+                primary,
+                Some((2140, 720))
+            ),
+            (2140, 720)
+        );
+        assert_eq!(
+            resolve_restored_cursor_point((3000, 350), true, virtual_mon, primary, None),
+            (1280, 720)
+        );
     }
 }

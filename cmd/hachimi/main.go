@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +41,7 @@ func main() {
 	}
 
 	liveCfg, cfgErr := core.LoadLiveConfig(resolveDotEnvPath())
+	liveCfg.Model = core.DefaultLiveModel
 	dialer := live.NewDialer(liveCfg)
 	hub := NewPreviewHub()
 	svc := NewHachimiService(liveCfg)
@@ -53,23 +53,6 @@ func main() {
 		log.Printf("live config warning: GEMINI_API_KEY is not configured")
 		svc.setConfigError(errors.New("GEMINI_API_KEY is not configured"))
 	}
-
-	modelsCtx, cancelModels := context.WithTimeout(context.Background(), 10*time.Second)
-	go func(cfg core.LiveConfig) {
-		defer cancelModels()
-		models, err := core.ListLiveModels(modelsCtx, cfg)
-		if err != nil {
-			if modelsCtx.Err() == nil {
-				log.Printf("list live models warning: %v", err)
-			}
-			models = core.DefaultLiveModelOptions()
-		}
-		if len(models) == 0 {
-			models = core.DefaultLiveModelOptions()
-		}
-		svc.setAvailableModels(models)
-		_ = UIEventBus.Broadcast(core.OrchestratorEvent{Type: "models_updated"})
-	}(liveCfg)
 
 	var (
 		sidecarDrv driver.DisplayDriver
@@ -106,19 +89,6 @@ func main() {
 		drv.OnPreviewFrame(hub.Publish)
 		drv.OnWatchEvent(orch.HandleWatchEvent)
 		drv.OnHumanInterrupt(orch.HandleHumanInterrupt)
-		drv.OnPortalCursor(func(ev driver.PortalCursorEvent) {
-			if ev.InputKind != "" {
-				orch.RecordHumanInput()
-			}
-			_ = UIEventBus.Broadcast(core.OrchestratorEvent{
-				Type:          "portal_cursor",
-				HasCursor:     ev.Active,
-				CursorX:       int(math.Round(ev.X)),
-				CursorY:       int(math.Round(ev.Y)),
-				PortalActive:  ev.Active,
-				PortalPressed: ev.Pressed,
-			})
-		})
 
 		svc.setOrchestrator(orch)
 
@@ -141,7 +111,6 @@ func main() {
 	var cleanupOnce sync.Once
 	cleanup := func() {
 		cleanupOnce.Do(func() {
-			cancelModels()
 			if orch != nil {
 				orch.Close()
 			}
@@ -171,11 +140,11 @@ func main() {
 	mygo.App.WhenReady(func() {
 		mygo.NewWindow(mygo.WindowOptions{
 			Title:           "HachimiLive",
-			Width:           1380,
-			Height:          860,
-			MinWidth:        960,
-			MinHeight:       640,
-			BackgroundColor: "#f7f7f8",
+			Width:           1280,
+			Height:          800,
+			MinWidth:        800,
+			MinHeight:       500,
+			BackgroundColor: "#0b0c0e",
 			URL:             "hachimi://app/",
 		})
 	})
@@ -191,6 +160,7 @@ func runPreflightCheck() int {
 	ok := true
 
 	cfg, err := core.LoadLiveConfig(envPath)
+	cfg.Model = core.DefaultLiveModel
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "live_config: FAIL (%v)\n", err)
 		ok = false

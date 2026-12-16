@@ -10,6 +10,7 @@ declare global {
 }
 
 type LiveMode = "silent" | "voice";
+type InputMode = "voice" | "text";
 
 interface DisplaySnapshot {
   display_id: number;
@@ -33,24 +34,15 @@ interface VddSnapshot {
   last_error?: string;
 }
 
-interface ModelOption {
-  id: string;
-  label: string;
-}
-
 interface StatusSnapshot {
   state?: string;
-  control_state?: string;
   platform?: string;
-  human_control?: boolean;
   driver_ready?: boolean;
   display?: DisplaySnapshot;
   permissions?: PermissionSnapshot;
   ax_trusted?: boolean;
   screen_capture_granted?: boolean;
-  models?: ModelOption[];
-  available_models?: ModelOption[];
-  selected_model?: string;
+  model?: string;
   live_connected?: boolean;
   live_mode?: LiveMode;
   frame_epoch?: number;
@@ -60,47 +52,8 @@ interface StatusSnapshot {
   error?: string;
 }
 
-interface RawWindowInfo {
-  window_id?: number;
-  WindowID?: number;
-  windowId?: number;
-  pid?: number;
-  PID?: number;
-  app_name?: string;
-  AppName?: string;
-  appName?: string;
-  title?: string;
-  Title?: string;
-  on_virtual?: boolean;
-  on_virtual_display?: boolean;
-  OnVirtual?: boolean;
-  onVirtual?: boolean;
-  thumbnail_b64?: string;
-  ThumbnailB64?: string;
-  thumbnailB64?: string;
-}
-
-interface NormalizedWindow {
-  id: number;
-  pid: number;
-  appName: string;
-  title: string;
-  onVirtual: boolean;
-  thumbnailB64: string;
-}
-
 interface HumanInputEvent {
-  kind:
-    | "click"
-    | "drag"
-    | "mouse_down"
-    | "mouse_up"
-    | "mouse_move"
-    | "scroll"
-    | "key_down"
-    | "text"
-    | "enter_portal"
-    | "exit_portal";
+  kind: "click" | "drag" | "mouse_move" | "scroll" | "key_down" | "text";
   x?: number;
   y?: number;
   x2?: number;
@@ -133,23 +86,15 @@ interface OrchestratorEvent {
   transcript_role?: string;
   audio_pcm24k_b64?: string;
   latency_ms?: number;
-  prompt_tokens?: number;
-  response_tokens?: number;
-  video_frames?: number;
-  audio_bytes_out?: number;
   has_active_task?: boolean;
   active_task?: string;
-  portal_active?: boolean;
-  portal_pressed?: boolean;
 }
 
-type ClickRingVariant = "agent" | "human" | "risk";
-
 interface ClickRing {
-  x: number;
-  y: number;
+  nx: number;
+  ny: number;
   bornAt: number;
-  variant: ClickRingVariant;
+  risk: boolean;
 }
 
 interface PointAtCallout {
@@ -158,16 +103,6 @@ interface PointAtCallout {
   label: string;
   bornAt: number;
   ttlMs: number;
-}
-
-interface AgentWaypoint {
-  nx: number;
-  ny: number;
-  risk: boolean;
-  pulse: boolean;
-  dragFromNx?: number;
-  dragFromNy?: number;
-  minAt: number;
 }
 
 interface ViewportPressState {
@@ -189,39 +124,41 @@ interface HighRiskState {
   submitted: boolean;
   startedAt: number;
   durationMs: number;
-  x: number;
-  y: number;
   action: string;
   reason: string;
 }
 
-interface WindowDragState {
-  win: NormalizedWindow;
-  pointerId: number;
-  startX: number;
-  startY: number;
-  active: boolean;
-  cardEl: HTMLElement;
-  ghostEl: HTMLElement | null;
-  overViewport: boolean;
-}
-
-interface ActiveVoiceBubble {
-  role: "user" | "agent";
-  rawText: string;
-  bodyEl: HTMLElement;
-  updatedAt: number;
-}
+type TranscriptEntry =
+  | {
+      id: number;
+      kind: "message";
+      role: "You" | "AI" | "Ask" | "System" | "Error";
+      text: string;
+      updatedAt: number;
+      streamingRole?: "user" | "agent";
+    }
+  | {
+      id: number;
+      kind: "turn";
+      turn: number;
+      summary: string;
+      thought: string;
+      actions: string[];
+      rawKeys: Set<string>;
+      frameStatus: string;
+      latencyMs: number;
+      expanded: boolean;
+    };
 
 type WorkletMessage =
   | { type: "level"; rms: number }
   | { type: "chunk"; pcm: ArrayBuffer; rms: number };
 
 const HIGH_RISK_DURATION_MS = 2500;
-const MAX_TRANSCRIPT_BLOCKS = 140;
-const RING_TTL_MS = 460;
-const POINT_AT_TTL_MS = 3500;
-const MOVE_THROTTLE_MS = 80;
+const MAX_TRANSCRIPT_ENTRIES = 120;
+const RING_TTL_MS = 420;
+const POINT_AT_TTL_MS = 3400;
+const MOVE_THROTTLE_MS = 90;
 const WHEEL_THROTTLE_MS = 80;
 const DRAG_THRESHOLD_PX = 6;
 const VAD_ONSET_RMS = 0.022;
@@ -229,9 +166,12 @@ const VAD_SUSTAIN_RMS = 0.014;
 const VAD_SILENCE_MS = 900;
 const VAD_SPEAKING_HOLD_MS = 260;
 const MAX_INFLIGHT_AUDIO_CHUNKS = 8;
+const VDD_DISMISS_KEY = "hachimi:vdd_dismissed";
 
-const IDLE_INPUT_PLACEHOLDER = "Enter an instruction, or press Ctrl+Space to talk…";
-const LISTENING_INPUT_PLACEHOLDER = "Listening… speak freely or type to steer";
+const MIC_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none"><rect x="5.5" y="2" width="5" height="7.5" rx="2.5" stroke="currentColor" stroke-width="1.5"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+const KEYBOARD_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none"><rect x="1.5" y="3.5" width="13" height="9" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M4.5 6.5h1M7.5 6.5h1M10.5 6.5h1M4.5 9.5h7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+const SPEAKER_OFF_SVG = `<svg viewBox="0 0 16 16" fill="none"><path d="M2.5 6.2h2.6L8.6 3.5v9L5.1 9.8H2.5z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M11.2 6.2l3 3.6M14.2 6.2l-3 3.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>`;
+const SPEAKER_ON_SVG = `<svg viewBox="0 0 16 16" fill="none"><path d="M2.5 6.2h2.6L8.6 3.5v9L5.1 9.8H2.5z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M11 5.6a3.4 3.4 0 0 1 0 4.8M12.9 3.9a5.8 5.8 0 0 1 0 8.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>`;
 
 const PCM16K_WORKLET_SOURCE = `
 class HachimiPcm16kProcessor extends AudioWorkletProcessor {
@@ -251,13 +191,9 @@ class HachimiPcm16kProcessor extends AudioWorkletProcessor {
 
   process(inputs) {
     const input = inputs[0];
-    if (!input || input.length === 0) {
-      return true;
-    }
+    if (!input || input.length === 0) return true;
     const channel = input[0];
-    if (!channel || channel.length === 0) {
-      return true;
-    }
+    if (!channel || channel.length === 0) return true;
 
     const inRate = this.inRate;
     const outRate = this.outRate;
@@ -312,7 +248,6 @@ class HachimiPcm16kProcessor extends AudioWorkletProcessor {
     return true;
   }
 }
-
 registerProcessor("hachimi-pcm16k-processor", HachimiPcm16kProcessor);
 `;
 
@@ -332,14 +267,7 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
   PageDown: "PageDown",
 };
 
-const MODIFIER_ONLY_KEYS = new Set([
-  "Meta",
-  "Control",
-  "Alt",
-  "Shift",
-  "CapsLock",
-  "Process",
-]);
+const MODIFIER_ONLY_KEYS = new Set(["Meta", "Control", "Alt", "Shift", "CapsLock", "Process"]);
 
 const CODE_PUNCTUATION_MAP: Record<string, string> = {
   BracketLeft: "[",
@@ -356,39 +284,12 @@ const CODE_PUNCTUATION_MAP: Record<string, string> = {
 };
 
 const el = {
-  statusDot: document.getElementById("status-dot") as HTMLElement,
-  statusText: document.getElementById("status-text") as HTMLElement,
-  livePill: document.getElementById("live-pill") as HTMLElement,
-  livePillTag: document.getElementById("live-pill-tag") as HTMLElement,
-  livePillSep: document.getElementById("live-pill-sep") as HTMLElement,
-  livePhase: document.getElementById("live-phase") as HTMLElement,
-  liveLatency: document.getElementById("live-latency") as HTMLElement,
-  modeSilentBtn: document.getElementById("mode-silent-btn") as HTMLButtonElement,
-  modeVoiceBtn: document.getElementById("mode-voice-btn") as HTMLButtonElement,
-  modelSelect: document.getElementById("model-select") as HTMLSelectElement,
-  windowShelfBtn: document.getElementById("window-shelf-btn") as HTMLButtonElement,
-  windowShelf: document.getElementById("window-shelf") as HTMLElement,
-  windowRefreshBtn: document.getElementById("window-refresh-btn") as HTMLButtonElement,
-  windowShelfCloseBtn: document.getElementById("window-shelf-close-btn") as HTMLButtonElement,
-  windowShelfList: document.getElementById("window-shelf-list") as HTMLElement,
-  stopTaskBtn: document.getElementById("stop-task-btn") as HTMLButtonElement,
-  takeoverBtn: document.getElementById("takeover-btn") as HTMLButtonElement,
-  transcriptToggleBtn: document.getElementById("transcript-toggle-btn") as HTMLButtonElement,
-  transcriptPanel: document.getElementById("transcript-panel") as HTMLElement,
-  transcriptList: document.getElementById("transcript-list") as HTMLElement,
-  transcriptClearBtn: document.getElementById("transcript-clear-btn") as HTMLButtonElement,
-  errorBanner: document.getElementById("error-banner") as HTMLElement,
-  errorBannerText: document.getElementById("error-banner-text") as HTMLElement,
-  errorBannerClose: document.getElementById("error-banner-close") as HTMLButtonElement,
-  vddBanner: document.getElementById("vdd-banner") as HTMLElement,
-  vddBannerText: document.getElementById("vdd-banner-text") as HTMLElement,
-  vddInstallBtn: document.getElementById("vdd-install-btn") as HTMLButtonElement,
-  vddBannerClose: document.getElementById("vdd-banner-close") as HTMLButtonElement,
   viewportFrame: document.getElementById("viewport-frame") as HTMLElement,
   viewportCanvas: document.getElementById("viewport-canvas") as HTMLCanvasElement,
   overlayCanvas: document.getElementById("overlay-canvas") as HTMLCanvasElement,
   viewportPlaceholder: document.getElementById("viewport-placeholder") as HTMLElement,
   placeholderWaiting: document.getElementById("placeholder-waiting") as HTMLElement,
+  placeholderLabel: document.getElementById("placeholder-label") as HTMLElement,
   permissionCard: document.getElementById("permission-card") as HTMLElement,
   permScreenStatus: document.getElementById("perm-screen-status") as HTMLElement,
   permAxStatus: document.getElementById("perm-ax-status") as HTMLElement,
@@ -396,130 +297,67 @@ const el = {
   permAxBtn: document.getElementById("perm-ax-btn") as HTMLButtonElement,
   permNote: document.getElementById("perm-note") as HTMLElement,
   permRetryBtn: document.getElementById("perm-retry-btn") as HTMLButtonElement,
-  hudToast: document.getElementById("hud-toast") as HTMLElement,
-  hudThought: document.getElementById("hud-thought") as HTMLElement,
-  hudThoughtDot: document.getElementById("hud-thought-dot") as HTMLElement,
-  hudThoughtText: document.getElementById("hud-thought-text") as HTMLElement,
+  vddPill: document.getElementById("vdd-pill") as HTMLElement,
+  vddText: document.getElementById("vdd-text") as HTMLElement,
+  vddInstallBtn: document.getElementById("vdd-install-btn") as HTMLButtonElement,
+  vddCloseBtn: document.getElementById("vdd-close-btn") as HTMLButtonElement,
+  errorPill: document.getElementById("error-pill") as HTMLElement,
+  errorText: document.getElementById("error-text") as HTMLElement,
+  errorCloseBtn: document.getElementById("error-close-btn") as HTMLButtonElement,
+  toastPill: document.getElementById("toast-pill") as HTMLElement,
   highRiskCard: document.getElementById("high-risk-card") as HTMLElement,
   highRiskCountdown: document.getElementById("high-risk-countdown") as HTMLElement,
   highRiskAction: document.getElementById("high-risk-action") as HTMLElement,
   highRiskReason: document.getElementById("high-risk-reason") as HTMLElement,
   highRiskReject: document.getElementById("high-risk-reject") as HTMLButtonElement,
   highRiskApprove: document.getElementById("high-risk-approve") as HTMLButtonElement,
-  commandForm: document.getElementById("command-form") as HTMLFormElement,
-  micBtn: document.getElementById("mic-btn") as HTMLButtonElement,
-  commandInput: document.getElementById("command-input") as HTMLInputElement,
+  transcriptShell: document.getElementById("transcript-shell") as HTMLElement,
+  transcriptToolbar: document.getElementById("transcript-toolbar") as HTMLElement,
+  transcriptClearBtn: document.getElementById("transcript-clear-btn") as HTMLButtonElement,
+  transcriptList: document.getElementById("transcript-list") as HTMLElement,
+  inputModeBtn: document.getElementById("input-mode-btn") as HTMLButtonElement,
+  inputModeIcon: document.getElementById("input-mode-icon") as HTMLElement,
+  inputModeLabel: document.getElementById("input-mode-label") as HTMLElement,
+  voiceStrip: document.getElementById("voice-strip") as HTMLButtonElement,
+  voiceDot: document.getElementById("voice-dot") as HTMLElement,
+  voiceEq: document.getElementById("voice-eq") as HTMLElement,
+  voiceStatus: document.getElementById("voice-status") as HTMLElement,
+  textForm: document.getElementById("text-form") as HTMLFormElement,
+  textInput: document.getElementById("text-input") as HTMLInputElement,
+  textSendBtn: document.getElementById("text-send-btn") as HTMLButtonElement,
+  aiSpeechBtn: document.getElementById("ai-speech-btn") as HTMLButtonElement,
+  stopBtn: document.getElementById("stop-btn") as HTMLButtonElement,
+  transcriptToggleBtn: document.getElementById("transcript-toggle-btn") as HTMLButtonElement,
+  transcriptCount: document.getElementById("transcript-count") as HTMLElement,
+  transcriptChevron: document.getElementById("transcript-chevron") as HTMLElement,
 };
 
-let controlState = "idle";
-let humanControl = false;
-let hasActiveTask = false;
-let liveConnected = false;
+const eqBarEls = Array.from(el.voiceEq.querySelectorAll<HTMLElement>(".eq-bar"));
+
+let inputMode: InputMode = "voice";
 let liveMode: LiveMode = "silent";
-let latestLatencyMs = 0;
+let controlState = "idle";
+let hasActiveTask = false;
+let driverReady = false;
+let screenGranted = true;
+let axTrusted = true;
+let displayVirtual = false;
+let hostPlatform = "";
+let vddState: VddSnapshot | null = null;
+let vddDismissed = loadVddDismissed();
+let displayWidth = 1280;
+let displayHeight = 800;
 let currentFrameEpoch = 0;
 let eventSeq = 0;
 
-let portalActive = false;
-let portalEnterInFlight = false;
-let portalAttemptGen = 0;
-let portalCooldownUntil = 0;
-
-let displayWidth = 1280;
-let displayHeight = 800;
-let driverReady = false;
-let hostPlatform = /windows/i.test(navigator.userAgent)
-  ? "windows"
-  : /macintosh|mac os x/i.test(navigator.userAgent)
-    ? "darwin"
-    : "";
-let displayVirtual = false;
-let vddState: VddSnapshot | null = null;
-let vddBannerDismissed = false;
-let screenGranted = false;
-let axTrusted = false;
-let transcriptCollapsed = false;
-let initialShelfAutoChecked = false;
-let hudToastTimer: number | undefined;
-let hudCaptionClearTimer: number | undefined;
-
 let streamLive = false;
 let streamLastSeq = 0;
-let streamAbort: AbortController | null = null;
 let streamGeneration = 0;
-let renderedModelKey = "";
-let lastCursor = { x: 0.5, y: 0.5 };
-let dragState: WindowDragState | null = null;
-let refreshWindowsGen = 0;
-let lastVirtualWindowCount = 0;
-const movingWindowIds = new Set<number>();
-let commandComposing = false;
-let commandCompositionEndedAt = 0;
-
-let viewportPress: ViewportPressState | null = null;
-const inputQueue: HumanInputEvent[] = [];
-let inputQueueRunning = false;
-let lastDownAt = 0;
-let lastDownX = 0;
-let lastDownY = 0;
-let lastDownButton: "left" | "right" | "middle" = "left";
-let clickStreak = 1;
-let lastMoveSentAt = 0;
-let pendingMoveTimer: number | undefined;
-let pendingMovePos: { x: number; y: number } | null = null;
-let lastWheelSentAt = 0;
-let pendingWheelTimer: number | undefined;
-let pendingWheelDy = 0;
-let pendingWheelDx = 0;
-let pendingWheelPos: { x: number; y: number } | null = null;
-let lastInputErrorAt = 0;
-
-let currentTurnNumber = 0;
-let currentTurnItemsEl: HTMLElement | null = null;
-let activeVoiceBubble: ActiveVoiceBubble | null = null;
-let lastRenderedNoteKey = "";
-let lastRenderedActionKey = "";
-const pendingUserMessages: string[] = [];
-
-const rings: ClickRing[] = [];
-let pointAtCallout: PointAtCallout | null = null;
-
-const portalCursor = {
-  visible: false,
-  nx: 0.5,
-  ny: 0.5,
-  pressed: false,
-};
-
-const agentCursor = {
-  visible: false,
-  nx: 0.5,
-  ny: 0.5,
-  targetNx: 0.5,
-  targetNy: 0.5,
-  pressedUntil: 0,
-  risk: false,
-  dragFromNx: null as number | null,
-  dragFromNy: null as number | null,
-  dragTraceUntil: 0,
-};
-
-const agentWaypoints: AgentWaypoint[] = [];
-let lastScheduledCursor = { nx: -1, ny: -1, at: 0, action: "" };
-
-const highRisk: HighRiskState = {
-  active: false,
-  submitted: false,
-  startedAt: 0,
-  durationMs: HIGH_RISK_DURATION_MS,
-  x: 0.5,
-  y: 0.5,
-  action: "",
-  reason: "",
-};
+let streamAbort: AbortController | null = null;
 
 let micActive = false;
 let micTransitioning = false;
+let micNeedsGesture = false;
 let micSessionGen = 0;
 let micStream: MediaStream | null = null;
 let micAudioCtx: AudioContext | null = null;
@@ -528,6 +366,7 @@ let micWorkletNode: AudioWorkletNode | null = null;
 let micMuteGainNode: GainNode | null = null;
 let micWorkletUrl: string | null = null;
 let inFlightAudioChunks = 0;
+let liveVoiceCaption = "";
 
 let vadSpeaking = false;
 let vadTurnHasSpeech = false;
@@ -539,20 +378,69 @@ let playbackCtx: AudioContext | null = null;
 let nextPlayTime = 0;
 const scheduledSources = new Set<AudioBufferSourceNode>();
 
+let transcriptEntries: TranscriptEntry[] = [];
+let transcriptCollapsed = false;
+let nextEntryId = 1;
+const pendingUserMessages: string[] = [];
+
+const rings: ClickRing[] = [];
+let pointAtCallout: PointAtCallout | null = null;
+let toastTimer: number | undefined;
+
+const highRisk: HighRiskState = {
+  active: false,
+  submitted: false,
+  startedAt: 0,
+  durationMs: HIGH_RISK_DURATION_MS,
+  action: "",
+  reason: "",
+};
+
+const inputQueue: HumanInputEvent[] = [];
+let inputQueueRunning = false;
+let viewportPress: ViewportPressState | null = null;
+let pendingMoveTimer: number | undefined;
+let pendingMovePos: { x: number; y: number } | null = null;
+let lastMoveSentAt = 0;
+let pendingWheelTimer: number | undefined;
+let pendingWheelDy = 0;
+let pendingWheelDx = 0;
+let pendingWheelPos: { x: number; y: number } | null = null;
+let lastWheelSentAt = 0;
+let lastDownAt = 0;
+let lastDownX = 0;
+let lastDownY = 0;
+let lastDownButton: "left" | "right" | "middle" = "left";
+let clickStreak = 0;
+let commandComposing = false;
+let commandCompositionEndedAt = 0;
+
+function loadVddDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(VDD_DISMISS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveVddDismissed(): void {
+  vddDismissed = true;
+  try {
+    window.localStorage.setItem(VDD_DISMISS_KEY, "1");
+  } catch {
+  }
+}
+
 function rpc<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
   if (!window.mygo) {
-    return Promise.reject(new Error("MyGo runtime bridge unavailable"));
+    return Promise.reject(new Error("Runtime bridge unavailable"));
   }
   return window.mygo.call<T>(`HachimiService.${method}`, ...args);
 }
 
 function formatError(err: unknown): string {
-  if (err instanceof Error && err.message) {
-    return err.message;
-  }
-  if (typeof err === "string") {
-    return err;
-  }
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string") return err;
   if (err && typeof err === "object") {
     const rec = err as Record<string, unknown>;
     if (typeof rec.message === "string" && rec.message) return rec.message;
@@ -570,142 +458,224 @@ function encodeBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
+function truncateText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+
 function showError(message: string): void {
-  const prevHidden = el.errorBanner.hidden;
-  if (!message) {
-    el.errorBanner.hidden = true;
-  } else {
-    el.errorBannerText.textContent = message;
-    el.errorBanner.hidden = false;
+  const clean = message.trim();
+  if (!clean) {
+    el.errorPill.hidden = true;
+    el.errorText.textContent = "";
+    return;
   }
-  if (el.errorBanner.hidden !== prevHidden) {
-    exitPortalOnLayoutChange();
-  }
+  el.errorText.textContent = clean;
+  el.errorPill.hidden = false;
 }
 
-function showToast(text: string, isError = false): void {
-  el.hudToast.textContent = text;
-  el.hudToast.classList.toggle("hud-toast--err", isError);
-  el.hudToast.hidden = false;
-  if (hudToastTimer !== undefined) {
-    window.clearTimeout(hudToastTimer);
+function showToast(message: string, isError = false): void {
+  const clean = message.trim();
+  if (!clean) return;
+  el.toastPill.textContent = clean;
+  el.toastPill.classList.toggle("toast-pill--err", isError);
+  el.toastPill.hidden = false;
+  if (toastTimer !== undefined) {
+    window.clearTimeout(toastTimer);
   }
-  hudToastTimer = window.setTimeout(() => {
-    el.hudToast.hidden = true;
-  }, isError ? 3400 : 1900);
-}
-
-function isHumanState(state: string): boolean {
-  return state.toLowerCase() === "human_active";
-}
-
-function isIdleState(state: string): boolean {
-  const s = state.toLowerCase();
-  return s === "" || s === "idle" || s === "done" || s === "stopped";
+  toastTimer = window.setTimeout(() => {
+    el.toastPill.hidden = true;
+  }, isError ? 3200 : 1800);
 }
 
 function isRiskState(state: string): boolean {
   const s = state.toLowerCase();
-  return s === "awaiting_approval" || s.includes("approval") || s.includes("risk") || s.includes("confirm");
+  return s === "awaiting_approval" || s.includes("approval") || s.includes("risk");
 }
 
-function isPausedState(state: string): boolean {
-  return state.toLowerCase().includes("pause");
-}
-
-function isPlayingAgentAudio(): boolean {
-  return scheduledSources.size > 0;
-}
-
-function resolveLivePhase(): string {
+function canInjectDirectInput(): boolean {
+  if (!driverReady || highRisk.active || hasActiveTask) return false;
   const s = controlState.toLowerCase();
-  if (isRiskState(s) || highRisk.active) return "Confirm";
-  if (humanControl || s === "human_active") return "Takeover";
-  if (vadSpeaking) return "Listening";
-  if (s === "acting" || s === "executing") return "Acting";
-  if (isPlayingAgentAudio()) return "Speaking";
-  if (s === "thinking") return "Thinking";
-  if (s === "connecting") return "Connecting";
-  if (s === "paused") return "Paused";
-  if (micActive) return "Listening";
-  return "Watching";
+  return s !== "acting" && s !== "thinking" && s !== "executing" && !isRiskState(s);
 }
 
-function renderLiveTelemetry(): void {
-  const isConnecting = !liveConnected && controlState.toLowerCase() === "connecting";
-  el.livePill.classList.toggle("live-pill--connected", liveConnected);
-  el.livePill.classList.toggle("live-pill--connecting", isConnecting);
+function setEqVisualLevel(level: number): void {
+  const weights = [0.55, 0.95, 0.72, 1.0, 0.48];
+  for (let i = 0; i < eqBarEls.length; i++) {
+    const scale = micActive ? Math.max(0.2, Math.min(1, 0.2 + level * weights[i])) : 0.22;
+    eqBarEls[i].style.setProperty("--eq-scale", scale.toFixed(3));
+  }
+}
 
-  if (liveConnected) {
-    el.livePillTag.textContent = "LIVE";
-    el.livePillSep.hidden = false;
-    el.livePhase.hidden = false;
-    el.livePhase.textContent = resolveLivePhase();
-    if (latestLatencyMs > 0) {
-      el.liveLatency.hidden = false;
-      el.liveLatency.textContent = `${latestLatencyMs}ms`;
-    } else {
-      el.liveLatency.hidden = true;
-    }
-  } else if (isConnecting) {
-    el.livePillTag.textContent = "CONNECTING";
-    el.livePillSep.hidden = true;
-    el.livePhase.hidden = true;
-    el.liveLatency.hidden = true;
+function renderCommandBar(): void {
+  const isVoiceInput = inputMode === "voice";
+  el.inputModeIcon.innerHTML = isVoiceInput ? MIC_ICON_SVG : KEYBOARD_ICON_SVG;
+  el.inputModeLabel.textContent = isVoiceInput ? "Voice" : "Text";
+  el.voiceStrip.hidden = !isVoiceInput;
+  el.textForm.hidden = isVoiceInput;
+
+  el.voiceDot.className = "voice-dot";
+  const s = controlState.toLowerCase();
+  const aiBusy = hasActiveTask || s === "thinking" || s === "acting" || scheduledSources.size > 0;
+
+  if (micActive && vadSpeaking) {
+    el.voiceDot.classList.add("voice-dot--speaking");
+  } else if (aiBusy) {
+    el.voiceDot.classList.add("voice-dot--busy");
+  } else if (micActive) {
+    el.voiceDot.classList.add("voice-dot--live");
+  }
+
+  el.voiceEq.classList.toggle("voice-eq--muted", !micActive);
+  if (!micActive) {
+    setEqVisualLevel(0);
+  }
+
+  let statusText = "Muted · Click to talk";
+  let statusActive = false;
+  if (micTransitioning) {
+    statusText = "Starting microphone…";
+  } else if (liveVoiceCaption) {
+    statusText = liveVoiceCaption;
+    statusActive = true;
+  } else if (micActive && vadSpeaking) {
+    statusText = "Listening…";
+    statusActive = true;
+  } else if (micActive && hasActiveTask) {
+    statusText = s === "acting" ? "Acting · Speak to steer…" : "Thinking · Speak to steer…";
+    statusActive = true;
+  } else if (micActive) {
+    statusText = "Listening…";
+  } else if (micNeedsGesture) {
+    statusText = "Click to enable microphone";
+  } else if (hasActiveTask) {
+    statusText = s === "acting" ? "Acting…" : "Thinking…";
+  }
+  el.voiceStatus.textContent = statusText;
+  el.voiceStatus.classList.toggle("voice-status--active", statusActive);
+
+  el.textInput.placeholder = hasActiveTask ? "Steer or interrupt…" : "Type an instruction…";
+  el.textSendBtn.hidden = el.textInput.value.trim().length === 0;
+
+  const speechOn = liveMode === "voice";
+  el.aiSpeechBtn.innerHTML = speechOn ? SPEAKER_ON_SVG : SPEAKER_OFF_SVG;
+  el.aiSpeechBtn.classList.toggle("icon-circle-btn--active", speechOn);
+  el.aiSpeechBtn.setAttribute("aria-pressed", String(speechOn));
+  el.aiSpeechBtn.title = speechOn ? "AI voice reply: On" : "AI voice reply: Off";
+
+  el.stopBtn.hidden = !hasActiveTask;
+
+  const hasTranscript = transcriptEntries.length > 0;
+  el.transcriptToggleBtn.hidden = !hasTranscript;
+  if (hasTranscript) {
+    const turnTotal = transcriptEntries.filter((e) => e.kind === "turn").length;
+    el.transcriptCount.textContent = String(turnTotal > 0 ? turnTotal : transcriptEntries.length);
+    el.transcriptChevron.textContent = transcriptCollapsed ? "▴" : "▾";
+    el.transcriptToggleBtn.setAttribute("aria-expanded", String(!transcriptCollapsed));
+    el.transcriptToggleBtn.title = transcriptCollapsed
+      ? "Expand transcript"
+      : "Collapse to latest line";
+  }
+}
+
+function renderPermissionsAndVdd(): void {
+  const needsPerm = driverReady && (!screenGranted || !axTrusted);
+  el.permissionCard.hidden = !needsPerm;
+  el.placeholderWaiting.hidden = needsPerm;
+
+  if (needsPerm) {
+    el.permScreenStatus.textContent = screenGranted ? "Granted" : "Required";
+    el.permScreenStatus.classList.toggle("perm-status--ok", screenGranted);
+    el.permAxStatus.textContent = axTrusted ? "Granted" : "Required";
+    el.permAxStatus.classList.toggle("perm-status--ok", axTrusted);
+    el.permNote.textContent =
+      hostPlatform === "darwin"
+        ? "Enable both in System Settings, then restart HachimiLive."
+        : "Grant permissions, then click Re-check.";
   } else {
-    el.livePillTag.textContent = micActive ? "LISTENING" : "STANDBY";
-    el.livePillSep.hidden = true;
-    el.livePhase.hidden = true;
-    if (latestLatencyMs > 0) {
-      el.liveLatency.hidden = false;
-      el.liveLatency.textContent = `${latestLatencyMs}ms`;
+    el.placeholderLabel.textContent = driverReady ? "Waiting for display frame…" : "Starting display…";
+  }
+
+  const vddSupported = vddState ? vddState.supported : hostPlatform === "windows";
+  const vddActive = Boolean(vddState?.active || displayVirtual);
+  const showVdd = vddSupported && driverReady && !vddActive && !vddDismissed;
+  el.vddPill.hidden = !showVdd;
+
+  if (showVdd) {
+    if (vddState?.installing) {
+      el.vddInstallBtn.disabled = true;
+      el.vddInstallBtn.textContent = "Installing…";
+    } else if (!el.vddInstallBtn.dataset.busy) {
+      el.vddInstallBtn.disabled = false;
+      el.vddInstallBtn.textContent = "Enable Virtual Display";
+    }
+    if (vddState?.last_error) {
+      el.vddText.textContent = `Virtual display error: ${vddState.last_error}`;
     } else {
-      el.liveLatency.hidden = true;
+      el.vddText.textContent = "Primary monitor active. Enable virtual display to isolate desktop.";
     }
   }
 }
 
-function renderLiveMode(): void {
-  const isVoice = liveMode === "voice";
-  el.modeSilentBtn.classList.toggle("mode-btn--active", !isVoice);
-  el.modeSilentBtn.setAttribute("aria-pressed", String(!isVoice));
-  el.modeVoiceBtn.classList.toggle("mode-btn--active", isVoice);
-  el.modeVoiceBtn.setAttribute("aria-pressed", String(isVoice));
+function applyStatusSnapshot(snap: StatusSnapshot): void {
+  const disp = snap.display;
+  if (disp && disp.width > 0 && disp.height > 0) {
+    syncDisplayDimensions(disp.width, disp.height);
+  }
+  if (snap.platform) {
+    hostPlatform = snap.platform.toLowerCase();
+  } else if (snap.vdd?.supported) {
+    hostPlatform = "windows";
+  }
+
+  vddState = snap.vdd ?? null;
+  displayVirtual = Boolean(disp?.virtual || snap.vdd?.active);
+  driverReady =
+    typeof snap.driver_ready === "boolean"
+      ? snap.driver_ready
+      : Boolean(disp && disp.width > 0 && disp.height > 0);
+
+  if (snap.permissions) {
+    screenGranted = Boolean(snap.permissions.screen_capture_granted);
+    axTrusted = Boolean(snap.permissions.ax_trusted);
+  } else {
+    screenGranted = Boolean(snap.screen_capture_granted ?? disp?.screen_capture_granted ?? driverReady);
+    axTrusted = Boolean(snap.ax_trusted ?? disp?.ax_trusted ?? driverReady);
+  }
+
+  if (snap.live_mode === "silent" || snap.live_mode === "voice") {
+    liveMode = snap.live_mode;
+  }
+  if (typeof snap.frame_epoch === "number" && snap.frame_epoch > 0) {
+    currentFrameEpoch = snap.frame_epoch;
+  }
+  if (snap.state) {
+    controlState = snap.state;
+  }
+  if (typeof snap.has_active_task === "boolean") {
+    hasActiveTask = snap.has_active_task;
+  }
+
+  renderPermissionsAndVdd();
+  renderCommandBar();
+  renderTranscript(false);
+
+  if (snap.error) {
+    showError(snap.error);
+  }
 }
 
-function renderHeaderStatus(): void {
-  el.statusDot.className = "status-dot";
-  if (!driverReady) {
-    el.statusDot.classList.add("status-dot--err");
-    el.statusText.textContent = "Not ready";
-  } else if (!screenGranted) {
-    el.statusDot.classList.add("status-dot--err");
-    el.statusText.textContent = "Permission required";
-  } else if (!axTrusted) {
-    el.statusDot.classList.add("status-dot--warn");
-    el.statusText.textContent = "Permission required";
-  } else if (isRiskState(controlState) || highRisk.active) {
-    el.statusDot.classList.add("status-dot--err");
-    el.statusText.textContent = "Confirm action";
-  } else if (humanControl) {
-    el.statusDot.classList.add("status-dot--warn");
-    el.statusText.textContent = "Human control";
-  } else if (isPausedState(controlState)) {
-    el.statusDot.classList.add("status-dot--warn");
-    el.statusText.textContent = "Paused";
-  } else if (!isIdleState(controlState) && controlState.toLowerCase() !== "watching") {
-    el.statusDot.classList.add("status-dot--ok");
-    el.statusText.textContent = `${displayWidth}×${displayHeight}`;
-  } else {
-    el.statusDot.classList.add("status-dot--ok");
-    el.statusText.textContent = `${displayWidth}×${displayHeight}`;
-  }
-  renderLiveTelemetry();
+async function fetchStatusSnapshot(): Promise<StatusSnapshot> {
+  const snap = await rpc<StatusSnapshot>("GetStatus");
+  applyStatusSnapshot(snap);
+  return snap;
 }
 
 function ensurePlaybackContext(): AudioContext | null {
   if (!playbackCtx) {
-    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const Ctor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) return null;
     try {
       playbackCtx = new Ctor({ sampleRate: 24000 });
@@ -732,8 +702,7 @@ function flushAudioPlayback(): void {
   scheduledSources.clear();
   nextPlayTime = 0;
   if (hadSources) {
-    syncControlButtons();
-    renderLiveTelemetry();
+    renderCommandBar();
   }
 }
 
@@ -775,8 +744,7 @@ function enqueueAudioOutChunk(b64: string): void {
     scheduledSources.delete(src);
     if (scheduledSources.size === 0) {
       nextPlayTime = 0;
-      syncControlButtons();
-      renderLiveTelemetry();
+      renderCommandBar();
     }
   };
 
@@ -786,19 +754,7 @@ function enqueueAudioOutChunk(b64: string): void {
   src.start(startAt);
 
   if (wasEmpty) {
-    syncControlButtons();
-    renderLiveTelemetry();
-  }
-}
-
-function syncMicVisualState(): void {
-  el.micBtn.setAttribute("aria-pressed", String(micActive));
-  el.micBtn.classList.toggle("mic-btn--active", micActive && !vadSpeaking);
-  el.micBtn.classList.toggle("mic-btn--speaking", micActive && vadSpeaking);
-  el.commandForm.classList.toggle("command-dock--listening", micActive);
-  el.commandInput.placeholder = micActive ? LISTENING_INPUT_PLACEHOLDER : IDLE_INPUT_PLACEHOLDER;
-  if (!micActive) {
-    el.micBtn.style.setProperty("--mic-level", "0");
+    renderCommandBar();
   }
 }
 
@@ -806,7 +762,7 @@ function processMicRms(rms: number): void {
   if (!micActive) return;
   const now = performance.now();
   const visualLevel = Math.min(1, Math.pow(Math.max(0, rms - 0.004) / 0.13, 0.65));
-  el.micBtn.style.setProperty("--mic-level", visualLevel.toFixed(3));
+  setEqVisualLevel(visualLevel);
 
   if (!vadTurnHasSpeech) {
     if (rms >= VAD_ONSET_RMS) {
@@ -816,8 +772,7 @@ function processMicRms(rms: number): void {
         vadSpeaking = true;
         vadLastSpeechAt = now;
         flushAudioPlayback();
-        syncMicVisualState();
-        renderLiveTelemetry();
+        renderCommandBar();
       }
     } else {
       vadOnsetFrames = 0;
@@ -830,8 +785,7 @@ function processMicRms(rms: number): void {
     if (!vadSpeaking) {
       vadSpeaking = true;
       flushAudioPlayback();
-      syncMicVisualState();
-      renderLiveTelemetry();
+      renderCommandBar();
     }
     return;
   }
@@ -839,17 +793,18 @@ function processMicRms(rms: number): void {
   const silenceElapsed = now - vadLastSpeechAt;
   if (vadSpeaking && silenceElapsed >= VAD_SPEAKING_HOLD_MS) {
     vadSpeaking = false;
-    syncMicVisualState();
-    renderLiveTelemetry();
+    renderCommandBar();
   }
 
   if (silenceElapsed >= VAD_SILENCE_MS) {
     vadTurnHasSpeech = false;
     vadSpeaking = false;
     vadOnsetFrames = 0;
-    syncMicVisualState();
-    renderLiveTelemetry();
-    void rpc("EndAudioTurn").catch(() => {});
+    liveVoiceCaption = "";
+    renderCommandBar();
+    if (window.mygo) {
+      void rpc("EndAudioTurn").catch(() => {});
+    }
   }
 }
 
@@ -908,25 +863,27 @@ async function stopMicStream(sendEndTurn = true): Promise<void> {
   vadTurnHasSpeech = false;
   vadOnsetFrames = 0;
   inFlightAudioChunks = 0;
+  liveVoiceCaption = "";
 
   teardownMicHardware();
-  syncMicVisualState();
-  renderLiveTelemetry();
+  renderCommandBar();
 
   if (wasActive && sendEndTurn && window.mygo) {
     await rpc("EndAudioTurn").catch(() => {});
   }
 }
 
-async function startMicStream(): Promise<void> {
+async function startMicStream(quietOnAutoStart = false): Promise<void> {
   if (micActive || micTransitioning) return;
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-    showToast("Microphone input is not supported in this WebView", true);
+    if (!quietOnAutoStart) {
+      showToast("Microphone unavailable in this WebView", true);
+    }
     return;
   }
 
   micTransitioning = true;
-  el.micBtn.disabled = true;
+  renderCommandBar();
   const gen = ++micSessionGen;
   ensurePlaybackContext();
 
@@ -946,34 +903,24 @@ async function startMicStream(): Promise<void> {
     }
 
     if (window.mygo) {
-      if (liveMode !== "voice") {
-        await rpc("SetLiveMode", "voice");
-        if (gen !== micSessionGen) {
-          for (const track of stream.getTracks()) track.stop();
-          return;
-        }
-        liveMode = "voice";
-        renderLiveMode();
-      }
       await rpc("StartVoiceStream");
       if (gen !== micSessionGen) {
         for (const track of stream.getTracks()) track.stop();
         return;
       }
-    } else {
-      liveMode = "voice";
-      renderLiveMode();
     }
 
-    const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const Ctor =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!Ctor) {
-      throw new Error("WebAudio AudioContext unavailable");
+      throw new Error("AudioContext unavailable");
     }
 
     const ctx = new Ctor();
     if (!ctx.audioWorklet) {
       void ctx.close().catch(() => {});
-      throw new Error("AudioWorklet unavailable in this WebView");
+      throw new Error("AudioWorklet unavailable");
     }
     if (ctx.state === "suspended") {
       await ctx.resume();
@@ -1008,9 +955,7 @@ async function startMicStream(): Promise<void> {
       processMicRms(data.rms);
 
       if (data.type === "chunk" && window.mygo) {
-        if (inFlightAudioChunks >= MAX_INFLIGHT_AUDIO_CHUNKS) {
-          return;
-        }
+        if (inFlightAudioChunks >= MAX_INFLIGHT_AUDIO_CHUNKS) return;
         inFlightAudioChunks += 1;
         const b64 = encodeBase64(data.pcm);
         void rpc("PushAudioChunk", b64)
@@ -1039,28 +984,26 @@ async function startMicStream(): Promise<void> {
     micWorkletNode = worklet;
     micMuteGainNode = muteGain;
     micActive = true;
+    micNeedsGesture = false;
     vadSpeaking = false;
     vadTurnHasSpeech = false;
     vadOnsetFrames = 0;
 
     vadWatchdogTimer = window.setInterval(() => {
       if (!micActive || !vadTurnHasSpeech) return;
-      const elapsed = performance.now() - vadLastSpeechAt;
-      if (elapsed >= VAD_SILENCE_MS) {
+      if (performance.now() - vadLastSpeechAt >= VAD_SILENCE_MS) {
         vadTurnHasSpeech = false;
         vadSpeaking = false;
         vadOnsetFrames = 0;
-        syncMicVisualState();
-        renderLiveTelemetry();
+        liveVoiceCaption = "";
+        renderCommandBar();
         if (window.mygo) {
           void rpc("EndAudioTurn").catch(() => {});
         }
       }
     }, 150);
 
-    syncMicVisualState();
-    renderLiveTelemetry();
-    showToast("Microphone live");
+    renderCommandBar();
   } catch (err) {
     if (stream && stream !== micStream) {
       for (const track of stream.getTracks()) {
@@ -1072,364 +1015,436 @@ async function startMicStream(): Promise<void> {
     }
     teardownMicHardware();
     micActive = false;
-    syncMicVisualState();
-    renderLiveTelemetry();
-
-    const name = err instanceof DOMException ? err.name : "";
-    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-      showToast("Microphone permission denied", true);
-    } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
-      showToast("No microphone hardware detected", true);
+    if (quietOnAutoStart) {
+      micNeedsGesture = true;
     } else {
-      showToast(`Microphone error: ${formatError(err)}`, true);
+      const name = err instanceof DOMException ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        showToast("Microphone permission denied", true);
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        showToast("No microphone detected", true);
+      } else {
+        showToast(`Microphone error: ${formatError(err)}`, true);
+      }
     }
   } finally {
     micTransitioning = false;
-    el.micBtn.disabled = false;
+    renderCommandBar();
   }
 }
 
 async function toggleMicStream(): Promise<void> {
   if (micTransitioning) return;
+  if (inputMode !== "voice") {
+    inputMode = "voice";
+    renderCommandBar();
+  }
   if (micActive) {
     await stopMicStream(true);
-    showToast("Microphone muted");
   } else {
-    await startMicStream();
+    await startMicStream(false);
   }
 }
 
-async function switchLiveMode(target: LiveMode): Promise<void> {
-  if (liveMode === target && !micActive) return;
+async function setInputMode(next: InputMode): Promise<void> {
+  if (inputMode === next) return;
+  inputMode = next;
+  if (next === "text") {
+    if (micActive) {
+      await stopMicStream(true);
+    }
+    renderCommandBar();
+    el.textInput.focus();
+  } else {
+    renderCommandBar();
+    await startMicStream(false);
+  }
+}
+
+async function toggleAiSpeechReply(): Promise<void> {
+  const target: LiveMode = liveMode === "voice" ? "silent" : "voice";
   ensurePlaybackContext();
-  el.modeSilentBtn.disabled = true;
-  el.modeVoiceBtn.disabled = true;
-  const prevMode = liveMode;
+  el.aiSpeechBtn.disabled = true;
+  const prev = liveMode;
   try {
     if (target === "silent") {
-      if (micActive) {
-        await stopMicStream(true);
-      }
       flushAudioPlayback();
     }
     liveMode = target;
-    renderLiveMode();
+    renderCommandBar();
     if (window.mygo) {
-      const snapSeq = eventSeq;
-      const res = await rpc("SetLiveMode", target);
-      await syncStatusOrRefresh(res, snapSeq);
-    }
-    showToast(target === "voice" ? "Voice co-pilot mode" : "Silent fast-actuator mode");
-  } catch (err) {
-    liveMode = prevMode;
-    renderLiveMode();
-    showError(`Failed to set mode: ${formatError(err)}`);
-  } finally {
-    el.modeSilentBtn.disabled = false;
-    el.modeVoiceBtn.disabled = false;
-  }
-}
-
-function resetInputInjectionState(): void {
-  if (pendingMoveTimer !== undefined) {
-    window.clearTimeout(pendingMoveTimer);
-    pendingMoveTimer = undefined;
-  }
-  pendingMovePos = null;
-  if (pendingWheelTimer !== undefined) {
-    window.clearTimeout(pendingWheelTimer);
-    pendingWheelTimer = undefined;
-  }
-  pendingWheelDy = 0;
-  pendingWheelDx = 0;
-  pendingWheelPos = null;
-  inputQueue.length = 0;
-  if (viewportPress !== null) {
-    try {
-      if (el.viewportFrame.hasPointerCapture(viewportPress.pointerId)) {
-        el.viewportFrame.releasePointerCapture(viewportPress.pointerId);
+      const res = await rpc<StatusSnapshot>("SetLiveMode", target);
+      if (res && typeof res === "object" && "state" in res) {
+        applyStatusSnapshot(res);
       }
-    } catch {
     }
-    viewportPress = null;
+  } catch (err) {
+    liveMode = prev;
+    renderCommandBar();
+    showError(`Mode switch failed: ${formatError(err)}`);
+  } finally {
+    el.aiSpeechBtn.disabled = false;
   }
 }
 
-function clearPortalState(withCooldown = false): void {
-  portalAttemptGen += 1;
-  portalActive = false;
-  portalCursor.visible = false;
-  portalCursor.pressed = false;
-  el.viewportFrame.classList.remove("viewport-frame--portal");
-  if (withCooldown) {
-    portalCooldownUntil = performance.now() + 220;
+function splitBatchActions(raw: string): { summary: string; details: string[] } {
+  const line = raw.trim();
+  const batchMatch = line.match(/^batch\((\d+)\):\s*(.+)$/);
+  if (batchMatch) {
+    const count = Number.parseInt(batchMatch[1], 10);
+    const steps = batchMatch[2]
+      .split(/\s*;\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(formatSingleAction);
+    const first = steps[0] || "Batch";
+    const summary = count > 1 ? `${first} (+${count - 1} more)` : first;
+    return { summary, details: steps };
+  }
+
+  const parts = line
+    .split(/\s*;\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length > 1) {
+    const formatted = parts.map(formatSingleAction);
+    const typeIdx = parts.findIndex((p) => p.startsWith("type "));
+    if (typeIdx !== -1) {
+      return { summary: formatSingleAction(parts[typeIdx]), details: formatted };
+    }
+    return { summary: `${formatted[0]} (+${formatted.length - 1} more)`, details: formatted };
+  }
+
+  const single = formatSingleAction(line);
+  return { summary: single, details: single ? [single] : [] };
+}
+
+function formatSingleAction(raw: string): string {
+  const line = raw.trim();
+  if (!line) return "";
+  if (line === "done") return "Completed";
+  if (line === "ask") return "Awaiting confirmation";
+  if (line.startsWith("ask ")) return `Ask: ${line.slice(4).trim()}`;
+  if (line.startsWith("type ")) return `Type "${truncateText(line.slice(5), 56)}"`;
+  if (line.startsWith("key ")) return `Key ${line.slice(4).trim()}`;
+  if (line.startsWith("open ")) return `Open "${truncateText(line.slice(5).trim(), 42)}"`;
+  if (line.startsWith("point_at ")) {
+    const tokens = line.split(/\s+/);
+    const label = tokens.slice(3).join(" ").trim();
+    return label ? `Point at "${label}" (${tokens[1]}, ${tokens[2]})` : `Point at ${tokens[1]}, ${tokens[2]}`;
+  }
+
+  const parts = line.split(/\s+/);
+  switch (parts[0]) {
+    case "click":
+      return parts.length >= 3 ? `Click ${parts[1]}, ${parts[2]}` : line;
+    case "click!":
+      return parts.length >= 3 ? `Click ${parts[1]}, ${parts[2]} (high-risk)` : line;
+    case "dbl":
+      return parts.length >= 3 ? `Double-click ${parts[1]}, ${parts[2]}` : line;
+    case "rclick":
+      return parts.length >= 3 ? `Right-click ${parts[1]}, ${parts[2]}` : line;
+    case "hover":
+      return parts.length >= 3 ? `Hover ${parts[1]}, ${parts[2]}` : line;
+    case "drag":
+      return parts.length >= 5 ? `Drag ${parts[1]}, ${parts[2]} → ${parts[3]}, ${parts[4]}` : line;
+    case "scroll": {
+      if (parts.length < 4) return line;
+      const dy = Number.parseInt(parts[3], 10);
+      if (!Number.isFinite(dy)) return line;
+      return dy >= 0 ? `Scroll down ${Math.abs(dy)}` : `Scroll up ${Math.abs(dy)}`;
+    }
+    case "hscroll": {
+      if (parts.length < 4) return line;
+      const dx = Number.parseInt(parts[3], 10);
+      if (!Number.isFinite(dx)) return line;
+      return dx >= 0 ? `Scroll right ${Math.abs(dx)}` : `Scroll left ${Math.abs(dx)}`;
+    }
+    case "zoom":
+      return parts.length >= 5 ? `Zoom ${parts[1]}, ${parts[2]} – ${parts[3]}, ${parts[4]}` : "Zoom";
+    case "wait": {
+      const ms = parts.length >= 2 ? Number.parseInt(parts[1], 10) : 0;
+      return ms > 0 ? `Wait ${(ms / 1000).toFixed(1)}s` : "Wait";
+    }
+    default:
+      return line;
   }
 }
 
-function exitPortalOnLayoutChange(): void {
-  if (!portalActive && !portalEnterInFlight) return;
-  if (portalActive) {
-    void rpc("InjectInput", { kind: "exit_portal" }).catch(() => {});
+function mergeVoiceChunk(prevRaw: string, nextRaw: string): string {
+  const next = nextRaw.trim();
+  const prev = prevRaw.trim();
+  if (!prev) return next;
+  if (!next) return prev;
+  if (next.startsWith(prev) && next.length >= prev.length) return next;
+  if (/^[.,!?;:%)\]}’']/.test(next) || /[(\[{“"'/-]$/.test(prev)) return prev + next;
+  if (/[\u3040-\u9fff]$/.test(prev) && /^[\u3040-\u9fff]/.test(next)) return prev + next;
+  return `${prev} ${next}`;
+}
+
+function trimTranscriptCap(): void {
+  if (transcriptEntries.length > MAX_TRANSCRIPT_ENTRIES) {
+    transcriptEntries.splice(0, transcriptEntries.length - MAX_TRANSCRIPT_ENTRIES);
   }
-  clearPortalState(true);
 }
 
-function syncControlButtons(): void {
-  el.stopTaskBtn.hidden = !hasActiveTask && !isPlayingAgentAudio();
-  el.takeoverBtn.textContent = humanControl
-    ? hasActiveTask
-      ? "Resume AI"
-      : "Exit Control"
-    : "Take Control";
-  el.takeoverBtn.classList.toggle("tool-btn--active", humanControl);
+function isNearBottom(): boolean {
+  return (
+    el.transcriptList.scrollHeight - el.transcriptList.scrollTop - el.transcriptList.clientHeight < 44
+  );
 }
 
-function applyControlState(
-  nextState: string,
-  explicitHuman?: boolean,
-  explicitHasActiveTask?: boolean
+function pushMessageEntry(
+  role: "You" | "AI" | "Ask" | "System" | "Error",
+  text: string,
+  streamingRole?: "user" | "agent"
 ): void {
-  controlState = nextState || "idle";
-  const prevHuman = humanControl;
-  humanControl = typeof explicitHuman === "boolean" ? explicitHuman : isHumanState(controlState);
-  if (typeof explicitHasActiveTask === "boolean") {
-    hasActiveTask = explicitHasActiveTask;
-  }
+  const clean = text.trim();
+  if (!clean) return;
+  const now = performance.now();
+  const stick = isNearBottom();
 
-  syncControlButtons();
-  el.viewportFrame.classList.toggle("viewport-frame--human", humanControl);
-  el.viewportFrame.classList.toggle("viewport-frame--portal", humanControl && portalActive);
-  el.viewportFrame.classList.toggle("viewport-frame--risk", highRisk.active || isRiskState(controlState));
-
-  if (prevHuman && !humanControl) {
-    clearPortalState();
-    resetInputInjectionState();
-    if (document.activeElement === el.viewportFrame) {
-      el.viewportFrame.blur();
+  if (streamingRole) {
+    const last = transcriptEntries[transcriptEntries.length - 1];
+    if (
+      last &&
+      last.kind === "message" &&
+      last.streamingRole === streamingRole &&
+      now - last.updatedAt < 4500
+    ) {
+      last.text = mergeVoiceChunk(last.text, clean);
+      last.updatedAt = now;
+      if (streamingRole === "user") {
+        liveVoiceCaption = last.text;
+      }
+      renderCommandBar();
+      renderTranscript(stick);
+      return;
     }
   }
 
-  if (!isRiskState(controlState) && highRisk.active) {
-    clearHighRisk();
+  transcriptEntries.push({
+    id: nextEntryId++,
+    kind: "message",
+    role,
+    text: clean,
+    updatedAt: now,
+    streamingRole,
+  });
+  if (streamingRole === "user") {
+    liveVoiceCaption = clean;
   }
-  renderHeaderStatus();
+  trimTranscriptCap();
+  renderCommandBar();
+  renderTranscript(true);
 }
 
-function renderModelOptions(models: ModelOption[], selected: string): void {
-  if (!models || models.length === 0) {
-    if (renderedModelKey !== "__empty__") {
-      renderedModelKey = "__empty__";
-      el.modelSelect.innerHTML = "";
-      const placeholder = document.createElement("option");
-      placeholder.value = selected || "";
-      placeholder.textContent = selected || "No models";
-      el.modelSelect.appendChild(placeholder);
+function closeStreamingBubbles(): void {
+  const last = transcriptEntries[transcriptEntries.length - 1];
+  if (last && last.kind === "message" && last.streamingRole) {
+    delete last.streamingRole;
+  }
+}
+
+function ensureTurnEntry(turn: number): Extract<TranscriptEntry, { kind: "turn" }> {
+  const resolvedTurn = turn > 0 ? turn : Math.max(1, transcriptEntries.filter((e) => e.kind === "turn").length);
+  for (let i = transcriptEntries.length - 1; i >= 0; i--) {
+    const entry = transcriptEntries[i];
+    if (entry.kind === "turn" && entry.turn === resolvedTurn) {
+      return entry;
     }
-    el.modelSelect.disabled = true;
+  }
+
+  closeStreamingBubbles();
+  const created: Extract<TranscriptEntry, { kind: "turn" }> = {
+    id: nextEntryId++,
+    kind: "turn",
+    turn: resolvedTurn,
+    summary: "Working…",
+    thought: "",
+    actions: [],
+    rawKeys: new Set<string>(),
+    frameStatus: "",
+    latencyMs: 0,
+    expanded: false,
+  };
+  transcriptEntries.push(created);
+  trimTranscriptCap();
+  return created;
+}
+
+function updateTurnFromEvent(ev: OrchestratorEvent): void {
+  const stick = isNearBottom();
+  const entry = ensureTurnEntry(ev.turn || 0);
+
+  const note = (ev.note || "").trim();
+  if (note && !entry.thought) {
+    entry.thought = note;
+  }
+
+  const rawLine = (ev.action_line || "").trim();
+  if (rawLine && rawLine !== "done" && !rawLine.startsWith("ask")) {
+    if (!entry.rawKeys.has(rawLine)) {
+      entry.rawKeys.add(rawLine);
+      const parsed = splitBatchActions(rawLine);
+      if (parsed.summary) {
+        entry.summary = parsed.summary;
+      }
+      for (const d of parsed.details) {
+        if (!entry.actions.includes(d)) {
+          entry.actions.push(d);
+        }
+      }
+    }
+  } else if (entry.summary === "Working…" && entry.thought) {
+    entry.summary = truncateText(entry.thought, 64);
+  }
+
+  if (typeof ev.latency_ms === "number" && ev.latency_ms > 0) {
+    entry.latencyMs = Math.round(ev.latency_ms);
+  }
+  if (ev.frame_status) {
+    entry.frameStatus = ev.frame_status.toUpperCase();
+  }
+
+  renderCommandBar();
+  renderTranscript(stick);
+}
+
+function formatLatencyBadge(ms: number): string {
+  if (ms <= 0) return "";
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function renderTranscript(scrollToBottom: boolean): void {
+  if (transcriptEntries.length === 0) {
+    el.transcriptShell.hidden = true;
+    el.transcriptToolbar.hidden = true;
+    el.transcriptList.innerHTML = "";
     return;
   }
-  el.modelSelect.disabled = false;
-  const key = models.map((m) => `${m.id}=${m.label}`).join("|");
-  if (key !== renderedModelKey) {
-    renderedModelKey = key;
-    el.modelSelect.innerHTML = "";
-    for (const opt of models) {
-      const option = document.createElement("option");
-      option.value = opt.id;
-      option.textContent = opt.label;
-      el.modelSelect.appendChild(option);
-    }
-  }
-  if (selected) {
-    el.modelSelect.value = selected;
-  }
-}
 
-function renderPermissionGuidance(): void {
-  const needsPermission = driverReady && (!screenGranted || !axTrusted);
-  el.permissionCard.hidden = !needsPermission;
-  el.placeholderWaiting.hidden = needsPermission;
-  if (!needsPermission) return;
+  el.transcriptShell.hidden = false;
+  el.transcriptShell.classList.toggle("transcript-shell--collapsed", transcriptCollapsed);
+  el.transcriptToolbar.hidden = transcriptCollapsed || hasActiveTask;
 
-  el.permScreenStatus.textContent = screenGranted ? "Granted" : "Not granted";
-  el.permScreenStatus.className = screenGranted
-    ? "perm-row-status perm-row-status--ok"
-    : "perm-row-status perm-row-status--err";
+  const visibleEntries = transcriptCollapsed
+    ? [transcriptEntries[transcriptEntries.length - 1]]
+    : transcriptEntries;
 
-  el.permAxStatus.textContent = axTrusted ? "Granted" : "Not granted";
-  el.permAxStatus.className = axTrusted
-    ? "perm-row-status perm-row-status--ok"
-    : "perm-row-status perm-row-status--warn";
+  el.transcriptList.innerHTML = "";
+  for (const entry of visibleEntries) {
+    const row = document.createElement("div");
+    row.className = "t-row";
 
-  el.permNote.textContent =
-    hostPlatform === "darwin"
-      ? "Enable both permissions in System Settings, then restart HachimiLive."
-      : "Grant display and input permissions, then click Re-check.";
-}
+    if (entry.kind === "message") {
+      const msg = document.createElement("div");
+      msg.className = transcriptCollapsed ? "t-msg t-msg--clickable" : "t-msg";
 
-function renderVirtualDisplayGuidance(): void {
-  const vddSupported = vddState ? vddState.supported : hostPlatform === "windows";
-  const vddActive = Boolean(vddState?.active || displayVirtual);
-  const show = vddSupported && driverReady && !vddActive && !vddBannerDismissed;
+      const roleSpan = document.createElement("span");
+      roleSpan.className =
+        entry.role === "Error"
+          ? "t-role t-role--err"
+          : entry.role === "Ask"
+            ? "t-role t-role--ask"
+            : "t-role";
+      roleSpan.textContent = entry.role;
 
-  const wasHidden = el.vddBanner.hidden;
-  el.vddBanner.hidden = !show;
+      const textSpan = document.createElement("span");
+      textSpan.className = "t-text t-text--wrap";
+      textSpan.textContent = entry.text;
 
-  if (show) {
-    if (vddState?.installing) {
-      el.vddInstallBtn.disabled = true;
-      el.vddInstallBtn.textContent = "Installing…";
-    } else if (!el.vddInstallBtn.dataset.busy) {
-      el.vddInstallBtn.disabled = false;
-      el.vddInstallBtn.textContent = "Enable Virtual Display";
-    }
-
-    if (vddState?.last_error) {
-      el.vddBannerText.textContent = `Virtual display error: ${vddState.last_error}`;
-    } else if (vddState?.installed && !vddState.active) {
-      el.vddBannerText.textContent =
-        "Virtual display driver installed. Click Enable Virtual Display to activate background monitor.";
+      msg.appendChild(roleSpan);
+      msg.appendChild(textSpan);
+      if (transcriptCollapsed) {
+        msg.title = "Click to expand transcript";
+        msg.addEventListener("click", () => {
+          transcriptCollapsed = false;
+          renderCommandBar();
+          renderTranscript(true);
+        });
+      }
+      row.appendChild(msg);
     } else {
-      el.vddBannerText.textContent =
-        "Using primary monitor. Enable a background virtual display to keep your desktop free.";
+      const head = document.createElement("button");
+      head.type = "button";
+      head.className = "t-turn-head";
+
+      const chev = document.createElement("span");
+      chev.className = "t-chevron";
+      chev.textContent = !transcriptCollapsed && entry.expanded ? "▾" : "▸";
+
+      const step = document.createElement("span");
+      step.className = "t-step";
+      step.textContent = String(entry.turn).padStart(2, "0");
+
+      const sum = document.createElement("span");
+      sum.className = "t-summary";
+      sum.textContent = entry.summary;
+
+      const meta = document.createElement("span");
+      meta.className = "t-meta";
+      meta.textContent = formatLatencyBadge(entry.latencyMs);
+
+      head.appendChild(chev);
+      head.appendChild(step);
+      head.appendChild(sum);
+      if (meta.textContent) {
+        head.appendChild(meta);
+      }
+
+      head.addEventListener("click", () => {
+        if (transcriptCollapsed) {
+          transcriptCollapsed = false;
+          entry.expanded = true;
+          renderCommandBar();
+          renderTranscript(true);
+          return;
+        }
+        entry.expanded = !entry.expanded;
+        renderTranscript(false);
+      });
+      row.appendChild(head);
+
+      if (!transcriptCollapsed && entry.expanded) {
+        const details = document.createElement("div");
+        details.className = "t-details";
+
+        if (entry.thought) {
+          const noteEl = document.createElement("div");
+          noteEl.className = "t-detail-line t-detail-line--muted";
+          noteEl.textContent = `note: ${entry.thought}`;
+          details.appendChild(noteEl);
+        }
+        for (const act of entry.actions) {
+          const actEl = document.createElement("div");
+          actEl.className = "t-detail-line";
+          actEl.textContent = act;
+          details.appendChild(actEl);
+        }
+        if (entry.frameStatus || entry.latencyMs > 0) {
+          const footerParts: string[] = [];
+          if (entry.frameStatus) footerParts.push(`frame ${entry.frameStatus}`);
+          if (entry.latencyMs > 0) footerParts.push(`${entry.latencyMs}ms`);
+          const metaEl = document.createElement("div");
+          metaEl.className = "t-detail-line t-detail-line--muted";
+          metaEl.textContent = footerParts.join(" · ");
+          details.appendChild(metaEl);
+        }
+
+        if (details.childElementCount > 0) {
+          row.appendChild(details);
+        }
+      }
     }
+
+    el.transcriptList.appendChild(row);
   }
 
-  if (el.vddBanner.hidden !== wasHidden) {
-    exitPortalOnLayoutChange();
+  if (scrollToBottom && !transcriptCollapsed) {
+    el.transcriptList.scrollTop = el.transcriptList.scrollHeight;
   }
-}
-
-function isStatusSnapshotLike(val: unknown): val is StatusSnapshot {
-  if (!val || typeof val !== "object") return false;
-  const rec = val as Record<string, unknown>;
-  return "state" in rec || "display" in rec || "control_state" in rec;
-}
-
-function applyStatusSnapshot(status: StatusSnapshot, applyLiveControl = true): void {
-  const disp = status.display;
-  if (disp && disp.width > 0 && disp.height > 0) {
-    displayWidth = disp.width;
-    displayHeight = disp.height;
-    el.viewportFrame.style.setProperty("--display-aspect", String(displayWidth / displayHeight));
-  }
-
-  if (status.platform) {
-    hostPlatform = status.platform.toLowerCase();
-  } else if (status.vdd?.supported) {
-    hostPlatform = "windows";
-  }
-
-  vddState = status.vdd ?? null;
-  displayVirtual = Boolean(disp?.virtual || status.vdd?.active);
-  driverReady =
-    typeof status.driver_ready === "boolean"
-      ? status.driver_ready
-      : Boolean(disp && disp.width > 0 && disp.height > 0);
-
-  if (status.permissions) {
-    screenGranted = Boolean(status.permissions.screen_capture_granted);
-    axTrusted = Boolean(status.permissions.ax_trusted);
-  } else {
-    screenGranted = Boolean(status.screen_capture_granted ?? disp?.screen_capture_granted ?? driverReady);
-    axTrusted = Boolean(status.ax_trusted ?? disp?.ax_trusted ?? driverReady);
-  }
-
-  if (typeof status.live_connected === "boolean") {
-    liveConnected = status.live_connected;
-  }
-  if (status.live_mode === "silent" || status.live_mode === "voice") {
-    liveMode = status.live_mode;
-    renderLiveMode();
-  }
-  if (typeof status.frame_epoch === "number" && status.frame_epoch > 0) {
-    currentFrameEpoch = status.frame_epoch;
-  }
-
-  const models = status.models ?? status.available_models ?? [];
-  renderModelOptions(models, status.selected_model || "");
-
-  const resolvedState = status.state ?? status.control_state ?? "idle";
-  if (applyLiveControl) {
-    applyControlState(resolvedState, status.human_control, Boolean(status.has_active_task));
-  } else {
-    renderHeaderStatus();
-  }
-  renderPermissionGuidance();
-  renderVirtualDisplayGuidance();
-
-  if (status.error) {
-    showError(status.error);
-  }
-}
-
-async function fetchStatusSnapshot(): Promise<StatusSnapshot> {
-  const snapSeq = eventSeq;
-  const snap = await rpc<StatusSnapshot>("GetStatus");
-  applyStatusSnapshot(snap, eventSeq === snapSeq);
-  return snap;
-}
-
-async function syncStatusOrRefresh(res: unknown, snapSeq: number): Promise<StatusSnapshot> {
-  if (isStatusSnapshotLike(res)) {
-    applyStatusSnapshot(res, eventSeq === snapSeq);
-    return res;
-  }
-  return fetchStatusSnapshot();
-}
-
-function drawHumanChevron(ctx: CanvasRenderingContext2D): void {
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(1.5, 17.5);
-  ctx.lineTo(6.8, 12.6);
-  ctx.lineTo(14.8, 11.4);
-  ctx.closePath();
-
-  ctx.shadowColor = "rgba(15, 23, 42, 0.24)";
-  ctx.shadowBlur = 2;
-  ctx.shadowOffsetX = 0;
-  ctx.shadowOffsetY = 1;
-  ctx.fillStyle = "#ffffff";
-  ctx.fill();
-
-  ctx.shadowColor = "transparent";
-  ctx.lineJoin = "round";
-  ctx.lineCap = "round";
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = "#2563eb";
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.arc(5.2, 8.6, 2, 0, Math.PI * 2);
-  ctx.fillStyle = "#2563eb";
-  ctx.fill();
-}
-
-function renderHumanCursorDataURL(scale: number): string {
-  const size = 28 * scale;
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return "";
-
-  ctx.scale(scale, scale);
-  ctx.translate(3, 3);
-  drawHumanChevron(ctx);
-
-  return canvas.toDataURL("image/png");
-}
-
-function buildHumanCursorCSS(): string {
-  const png1x = renderHumanCursorDataURL(1);
-  const png2x = renderHumanCursorDataURL(2);
-  if (!png1x || !png2x) return "crosshair";
-  const imageSet = `-webkit-image-set(url("${png1x}") 1x, url("${png2x}") 2x) 3 3, crosshair`;
-  if (typeof CSS !== "undefined" && typeof CSS.supports === "function" && !CSS.supports("cursor", imageSet)) {
-    return `url("${png1x}") 3 3, crosshair`;
-  }
-  return imageSet;
 }
 
 function normalizeCoord(x: number, y: number): { nx: number; ny: number } {
@@ -1457,478 +1472,9 @@ function mapPointerToDisplay(clientX: number, clientY: number): { x: number; y: 
   };
 }
 
-function isProtectedOverlayTarget(target: EventTarget | null): boolean {
-  const node = target as HTMLElement | null;
-  return Boolean(node?.closest("#permission-card, #high-risk-card"));
-}
-
-async function drainInputQueue(): Promise<void> {
-  if (inputQueueRunning) return;
-  inputQueueRunning = true;
-  try {
-    while (inputQueue.length > 0 && humanControl) {
-      const next = inputQueue.shift()!;
-      if (next.kind === "scroll" && !next.dy && !next.dx) continue;
-      try {
-        await rpc("InjectInput", next);
-      } catch (err) {
-        if (next.kind === "mouse_move" || next.kind === "scroll") continue;
-        const now = performance.now();
-        if (now - lastInputErrorAt > 3000) {
-          lastInputErrorAt = now;
-          showError(`Input failed: ${formatError(err)}`);
-        }
-      }
-    }
-  } finally {
-    inputQueueRunning = false;
-    if (inputQueue.length > 0 && humanControl) {
-      void drainInputQueue();
-    }
-  }
-}
-
-function enqueueInjectInput(ev: HumanInputEvent): void {
-  if (!humanControl) return;
-
-  if (ev.kind === "mouse_move") {
-    if (inputQueue.some((item) => item.kind !== "mouse_move")) {
-      return;
-    }
-    const last = inputQueue[inputQueue.length - 1];
-    if (last && last.kind === "mouse_move") {
-      inputQueue[inputQueue.length - 1] = ev;
-    } else {
-      inputQueue.push(ev);
-    }
-  } else if (ev.kind === "text") {
-    const last = inputQueue[inputQueue.length - 1];
-    if (last && last.kind === "text") {
-      last.text = (last.text || "") + (ev.text || "");
-    } else {
-      inputQueue.push(ev);
-    }
-  } else if (ev.kind === "scroll") {
-    const last = inputQueue[inputQueue.length - 1];
-    if (last && last.kind === "scroll") {
-      last.dy = (last.dy || 0) + (ev.dy || 0);
-      last.dx = (last.dx || 0) + (ev.dx || 0);
-      last.x = ev.x;
-      last.y = ev.y;
-    } else {
-      inputQueue.push(ev);
-    }
-  } else if (ev.kind === "click" || ev.kind === "drag") {
-    for (let i = inputQueue.length - 1; i >= 0; i--) {
-      if (inputQueue[i].kind === "mouse_move") {
-        inputQueue.splice(i, 1);
-      }
-    }
-    inputQueue.push(ev);
-  } else {
-    inputQueue.push(ev);
-  }
-
-  void drainInputQueue();
-}
-
-function resolveComboBaseKey(e: KeyboardEvent): string | null {
-  if (e.code === "Space") return "Space";
-  if (SPECIAL_KEY_MAP[e.key]) return SPECIAL_KEY_MAP[e.key];
-  if (e.key === " ") return "Space";
-  if (/^F([1-9]|1[0-2])$/.test(e.key)) return e.key;
-  if (e.metaKey || e.ctrlKey || e.altKey) {
-    if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3).toLowerCase();
-    if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
-    if (CODE_PUNCTUATION_MAP[e.code]) return CODE_PUNCTUATION_MAP[e.code];
-  }
-  if (e.key.length === 1) return e.key.toLowerCase();
-  return null;
-}
-
-async function tryEnterPortal(clientX: number, clientY: number): Promise<void> {
-  if (
-    hostPlatform === "windows" ||
-    !humanControl ||
-    portalActive ||
-    portalEnterInFlight ||
-    dragState !== null ||
-    viewportPress !== null ||
-    performance.now() < portalCooldownUntil
-  ) {
-    return;
-  }
-  const rect = el.viewportFrame.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return;
-
-  const pos = mapPointerToDisplay(clientX, clientY);
-  const { nx, ny } = mapPointerToNormalized(clientX, clientY);
-  const gen = ++portalAttemptGen;
-
-  portalEnterInFlight = true;
-  try {
-    await rpc("InjectInput", {
-      kind: "enter_portal",
-      x: pos.x,
-      y: pos.y,
-      x2: Math.round(rect.width),
-      y2: Math.round(rect.height),
-    });
-    if (!humanControl || gen !== portalAttemptGen) return;
-    portalActive = true;
-    el.viewportFrame.classList.add("viewport-frame--portal");
-    resetInputInjectionState();
-    if (!portalCursor.visible) {
-      portalCursor.visible = true;
-      portalCursor.nx = nx;
-      portalCursor.ny = ny;
-      portalCursor.pressed = false;
-    }
-  } catch {
-    if (gen !== portalAttemptGen) return;
-    portalActive = false;
-    el.viewportFrame.classList.remove("viewport-frame--portal");
-    portalCooldownUntil = performance.now() + 500;
-  } finally {
-    portalEnterInFlight = false;
-  }
-}
-
-function setupViewportInput(): void {
-  const cancelPendingHover = (): void => {
-    if (pendingMoveTimer !== undefined) {
-      window.clearTimeout(pendingMoveTimer);
-      pendingMoveTimer = undefined;
-    }
-    pendingMovePos = null;
-  };
-
-  const flushPendingMove = (): void => {
-    pendingMoveTimer = undefined;
-    if (!humanControl || portalActive || portalEnterInFlight || viewportPress !== null || !pendingMovePos) {
-      pendingMovePos = null;
-      return;
-    }
-    const pos = pendingMovePos;
-    pendingMovePos = null;
-    lastMoveSentAt = performance.now();
-    enqueueInjectInput({ kind: "mouse_move", x: pos.x, y: pos.y });
-  };
-
-  const flushPendingWheel = (): void => {
-    pendingWheelTimer = undefined;
-    if (!humanControl || portalActive || portalEnterInFlight || !pendingWheelPos) {
-      pendingWheelDy = 0;
-      pendingWheelDx = 0;
-      pendingWheelPos = null;
-      return;
-    }
-    const dy = Math.round(pendingWheelDy);
-    const dx = Math.round(pendingWheelDx);
-    const pos = pendingWheelPos;
-    pendingWheelDy = 0;
-    pendingWheelDx = 0;
-    pendingWheelPos = null;
-    if (dy === 0 && dx === 0) return;
-    lastWheelSentAt = performance.now();
-    enqueueInjectInput({ kind: "scroll", x: pos.x, y: pos.y, dy, dx });
-  };
-
-  window.addEventListener("resize", exitPortalOnLayoutChange);
-
-  el.viewportFrame.addEventListener("pointerenter", (e) => {
-    if (
-      !humanControl ||
-      dragState !== null ||
-      isProtectedOverlayTarget(document.elementFromPoint(e.clientX, e.clientY))
-    ) {
-      return;
-    }
-    void tryEnterPortal(e.clientX, e.clientY);
-  });
-
-  el.viewportFrame.addEventListener("pointerdown", (e) => {
-    if (
-      !humanControl ||
-      portalActive ||
-      portalEnterInFlight ||
-      dragState !== null ||
-      isProtectedOverlayTarget(e.target)
-    ) {
-      return;
-    }
-    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
-
-    e.preventDefault();
-    el.viewportFrame.focus({ preventScroll: true });
-    cancelPendingHover();
-
-    if (viewportPress !== null) {
-      try {
-        if (el.viewportFrame.hasPointerCapture(viewportPress.pointerId)) {
-          el.viewportFrame.releasePointerCapture(viewportPress.pointerId);
-        }
-      } catch {
-      }
-      viewportPress = null;
-    }
-
-    const startDisplay = mapPointerToDisplay(e.clientX, e.clientY);
-    const { nx: startNx, ny: startNy } = mapPointerToNormalized(e.clientX, e.clientY);
-    const button: "left" | "right" | "middle" =
-      e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
-
-    const now = performance.now();
-    if (
-      button === lastDownButton &&
-      now - lastDownAt <= 400 &&
-      Math.hypot(e.clientX - lastDownX, e.clientY - lastDownY) <= 6
-    ) {
-      clickStreak = Math.min(clickStreak + 1, 3);
-    } else {
-      clickStreak = 1;
-    }
-    lastDownAt = now;
-    lastDownX = e.clientX;
-    lastDownY = e.clientY;
-    lastDownButton = button;
-
-    const clickCount = Math.max(e.detail || 0, clickStreak);
-
-    try {
-      el.viewportFrame.setPointerCapture(e.pointerId);
-    } catch {
-    }
-
-    viewportPress = {
-      pointerId: e.pointerId,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      startDisplay,
-      startNx,
-      startNy,
-      currNx: startNx,
-      currNy: startNy,
-      button,
-      clickCount,
-      moved: false,
-    };
-  });
-
-  el.viewportFrame.addEventListener("pointermove", (e) => {
-    if (!humanControl || portalActive || dragState !== null) return;
-
-    if (viewportPress !== null) {
-      if (viewportPress.pointerId !== e.pointerId) return;
-      const { nx, ny } = mapPointerToNormalized(e.clientX, e.clientY);
-      viewportPress.currNx = nx;
-      viewportPress.currNy = ny;
-      if (
-        !viewportPress.moved &&
-        Math.hypot(e.clientX - viewportPress.startClientX, e.clientY - viewportPress.startClientY) >
-          DRAG_THRESHOLD_PX
-      ) {
-        viewportPress.moved = true;
-      }
-      return;
-    }
-
-    if (isProtectedOverlayTarget(e.target)) {
-      cancelPendingHover();
-      return;
-    }
-
-    void tryEnterPortal(e.clientX, e.clientY);
-    if (portalEnterInFlight) {
-      cancelPendingHover();
-      return;
-    }
-
-    const pos = mapPointerToDisplay(e.clientX, e.clientY);
-    const now = performance.now();
-    const elapsed = now - lastMoveSentAt;
-
-    if (elapsed >= MOVE_THROTTLE_MS) {
-      cancelPendingHover();
-      lastMoveSentAt = now;
-      enqueueInjectInput({ kind: "mouse_move", x: pos.x, y: pos.y });
-      return;
-    }
-
-    pendingMovePos = pos;
-    if (pendingMoveTimer === undefined) {
-      pendingMoveTimer = window.setTimeout(flushPendingMove, MOVE_THROTTLE_MS - elapsed);
-    }
-  });
-
-  el.viewportFrame.addEventListener("pointerup", (e) => {
-    if (!viewportPress || viewportPress.pointerId !== e.pointerId) return;
-
-    const press = viewportPress;
-    viewportPress = null;
-    cancelPendingHover();
-
-    try {
-      if (el.viewportFrame.hasPointerCapture(e.pointerId)) {
-        el.viewportFrame.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-    }
-
-    if (!humanControl || portalActive) return;
-
-    const endDisplay = mapPointerToDisplay(e.clientX, e.clientY);
-    if (!press.moved) {
-      pushClickRing(press.startDisplay.x, press.startDisplay.y, "human");
-      enqueueInjectInput({
-        kind: "click",
-        x: press.startDisplay.x,
-        y: press.startDisplay.y,
-        button: press.button,
-        click_count: press.clickCount,
-      });
-    } else {
-      pushClickRing(endDisplay.x, endDisplay.y, "human");
-      enqueueInjectInput({
-        kind: "drag",
-        x: press.startDisplay.x,
-        y: press.startDisplay.y,
-        x2: endDisplay.x,
-        y2: endDisplay.y,
-        button: press.button,
-      });
-    }
-  });
-
-  el.viewportFrame.addEventListener("pointercancel", (e) => {
-    if (!viewportPress || viewportPress.pointerId !== e.pointerId) return;
-    try {
-      if (el.viewportFrame.hasPointerCapture(e.pointerId)) {
-        el.viewportFrame.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-    }
-    viewportPress = null;
-  });
-
-  el.viewportFrame.addEventListener("pointerleave", () => {
-    if (viewportPress === null) {
-      cancelPendingHover();
-    }
-  });
-
-  el.viewportFrame.addEventListener(
-    "wheel",
-    (e) => {
-      if (
-        !humanControl ||
-        portalActive ||
-        portalEnterInFlight ||
-        dragState !== null ||
-        isProtectedOverlayTarget(e.target)
-      ) {
-        return;
-      }
-      e.preventDefault();
-
-      let rawDy = e.deltaY;
-      let rawDx = e.deltaX;
-      if (e.deltaMode === 1) {
-        rawDy *= 20;
-        rawDx *= 20;
-      } else if (e.deltaMode === 2) {
-        rawDy *= 400;
-        rawDx *= 400;
-      }
-
-      const pos = mapPointerToDisplay(e.clientX, e.clientY);
-      pendingWheelDy += rawDy;
-      pendingWheelDx += rawDx;
-      pendingWheelPos = pos;
-
-      const now = performance.now();
-      const elapsed = now - lastWheelSentAt;
-      if (elapsed >= WHEEL_THROTTLE_MS) {
-        if (pendingWheelTimer !== undefined) {
-          window.clearTimeout(pendingWheelTimer);
-          pendingWheelTimer = undefined;
-        }
-        flushPendingWheel();
-      } else if (pendingWheelTimer === undefined) {
-        pendingWheelTimer = window.setTimeout(flushPendingWheel, WHEEL_THROTTLE_MS - elapsed);
-      }
-    },
-    { passive: false }
-  );
-
-  el.viewportFrame.addEventListener("contextmenu", (e) => {
-    if (humanControl && !isProtectedOverlayTarget(e.target)) {
-      e.preventDefault();
-    }
-  });
-
-  el.viewportFrame.addEventListener("keydown", (e) => {
-    if (
-      !humanControl ||
-      portalActive ||
-      portalEnterInFlight ||
-      document.activeElement !== el.viewportFrame ||
-      e.isComposing
-    ) {
-      return;
-    }
-    if (MODIFIER_ONLY_KEYS.has(e.key)) return;
-
-    if (e.metaKey || e.ctrlKey || e.altKey) {
-      const base = resolveComboBaseKey(e);
-      if (!base) return;
-      const mods: string[] = [];
-      if (e.metaKey) mods.push("Cmd");
-      if (e.ctrlKey) mods.push("Ctrl");
-      if (e.altKey) mods.push("Alt");
-      if (e.shiftKey) mods.push("Shift");
-      e.preventDefault();
-      e.stopPropagation();
-      enqueueInjectInput({ kind: "key_down", key: [...mods, base].join("+") });
-      return;
-    }
-
-    if (e.key === "Dead") return;
-
-    const special = SPECIAL_KEY_MAP[e.key] || (/^F([1-9]|1[0-2])$/.test(e.key) ? e.key : "");
-    if (special) {
-      const key = e.shiftKey ? `Shift+${special}` : special;
-      e.preventDefault();
-      e.stopPropagation();
-      enqueueInjectInput({ kind: "key_down", key });
-      return;
-    }
-
-    if (e.key.length === 1) {
-      e.preventDefault();
-      e.stopPropagation();
-      enqueueInjectInput({ kind: "text", text: e.key });
-    }
-  });
-}
-
-function pushClickRingNormalized(nx: number, ny: number, variant: ClickRingVariant): void {
-  lastCursor = { x: nx, y: ny };
-  rings.push({ x: nx, y: ny, bornAt: performance.now(), variant });
-}
-
-function pushClickRing(x: number, y: number, variant: ClickRingVariant): void {
+function pushClickRing(x: number, y: number, risk = false): void {
   const { nx, ny } = normalizeCoord(x, y);
-  pushClickRingNormalized(nx, ny, variant);
-}
-
-function fadeOutPointAtEarly(): void {
-  if (!pointAtCallout) return;
-  const elapsed = performance.now() - pointAtCallout.bornAt;
-  const remaining = pointAtCallout.ttlMs - elapsed;
-  if (remaining > 200) {
-    pointAtCallout.ttlMs = elapsed + 200;
-  }
+  rings.push({ nx, ny, bornAt: performance.now(), risk });
 }
 
 function showPointAtCallout(x: number, y: number, label: string): void {
@@ -1936,108 +1482,10 @@ function showPointAtCallout(x: number, y: number, label: string): void {
   pointAtCallout = {
     nx,
     ny,
-    label: label.trim(),
+    label,
     bornAt: performance.now(),
     ttlMs: POINT_AT_TTL_MS,
   };
-}
-
-function scheduleAgentCursor(ev: OrchestratorEvent): void {
-  const hasCoords = ev.has_cursor || (ev.cursor_x !== undefined && ev.cursor_y !== undefined);
-  if (!hasCoords || ev.cursor_x === undefined || ev.cursor_y === undefined) return;
-
-  const now = performance.now();
-  const evType = (ev.type || "").toLowerCase();
-  const action = (ev.action_line || ev.high_risk_action || "").trim();
-  const { nx, ny } = normalizeCoord(ev.cursor_x, ev.cursor_y);
-  const isRisk = action.startsWith("click!") || evType === "high_risk";
-  const isClickLike =
-    evType !== "point_at" && (/^(click!?|dbl|rclick)\b/.test(action) || evType === "high_risk");
-  const dragMatch = /^drag\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/.exec(action);
-
-  const samePoint =
-    Math.abs(nx - lastScheduledCursor.nx) < 0.0005 &&
-    Math.abs(ny - lastScheduledCursor.ny) < 0.0005 &&
-    now - lastScheduledCursor.at < 250;
-  if (samePoint && (!dragMatch || action === lastScheduledCursor.action)) {
-    agentCursor.visible = true;
-    if (isRisk) {
-      agentCursor.risk = true;
-    }
-    if (isClickLike) {
-      agentCursor.pressedUntil = Math.max(agentCursor.pressedUntil, now + 220);
-    }
-    return;
-  }
-  lastScheduledCursor = { nx, ny, at: now, action };
-
-  if (dragMatch) {
-    const x1 = Number.parseInt(dragMatch[1], 10);
-    const y1 = Number.parseInt(dragMatch[2], 10);
-    const x2 = Number.parseInt(dragMatch[3], 10);
-    const y2 = Number.parseInt(dragMatch[4], 10);
-    const start = normalizeCoord(x1, y1);
-    const end = normalizeCoord(x2, y2);
-    if (!agentCursor.visible) {
-      agentCursor.visible = true;
-      agentCursor.nx = start.nx;
-      agentCursor.ny = start.ny;
-      agentCursor.targetNx = start.nx;
-      agentCursor.targetNy = start.ny;
-    }
-    const baseAt =
-      agentWaypoints.length > 0
-        ? Math.max(now, agentWaypoints[agentWaypoints.length - 1].minAt + 160)
-        : now;
-    agentWaypoints.push({
-      nx: start.nx,
-      ny: start.ny,
-      risk: isRisk,
-      pulse: true,
-      minAt: baseAt,
-    });
-    agentWaypoints.push({
-      nx: end.nx,
-      ny: end.ny,
-      risk: isRisk,
-      pulse: false,
-      dragFromNx: start.nx,
-      dragFromNy: start.ny,
-      minAt: baseAt + 160,
-    });
-    return;
-  }
-
-  if (!agentCursor.visible) {
-    agentCursor.visible = true;
-    agentCursor.nx = nx;
-    agentCursor.ny = ny;
-    agentCursor.targetNx = nx;
-    agentCursor.targetNy = ny;
-    agentCursor.risk = isRisk;
-    agentCursor.dragFromNx = null;
-    agentCursor.dragFromNy = null;
-    agentCursor.dragTraceUntil = 0;
-    if (isClickLike) {
-      agentCursor.pressedUntil = now + 220;
-      pushClickRingNormalized(nx, ny, isRisk ? "risk" : "agent");
-    } else {
-      lastCursor = { x: nx, y: ny };
-    }
-    return;
-  }
-
-  const minAt =
-    agentWaypoints.length > 0
-      ? Math.max(now, agentWaypoints[agentWaypoints.length - 1].minAt + 160)
-      : now;
-  agentWaypoints.push({
-    nx,
-    ny,
-    risk: isRisk,
-    pulse: isClickLike,
-    minAt,
-  });
 }
 
 function lockHighRiskSubmission(): void {
@@ -2047,22 +1495,14 @@ function lockHighRiskSubmission(): void {
 }
 
 function startHighRisk(ev: OrchestratorEvent): void {
-  const now = performance.now();
-  let nx = lastCursor.x;
-  let ny = lastCursor.y;
-  if ((ev.has_cursor || (ev.cursor_x !== undefined && ev.cursor_y !== undefined)) && ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
-    const mapped = normalizeCoord(ev.cursor_x, ev.cursor_y);
-    nx = mapped.nx;
-    ny = mapped.ny;
-    scheduleAgentCursor(ev);
+  if (ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
+    pushClickRing(ev.cursor_x, ev.cursor_y, true);
   }
   highRisk.active = true;
   highRisk.submitted = false;
-  highRisk.startedAt = now;
+  highRisk.startedAt = performance.now();
   highRisk.durationMs = HIGH_RISK_DURATION_MS;
-  highRisk.x = nx;
-  highRisk.y = ny;
-  highRisk.action = formatActionLine(ev.high_risk_action || ev.action_line || "") || "High-risk action";
+  highRisk.action = formatSingleAction(ev.high_risk_action || ev.action_line || "") || "High-risk action";
   highRisk.reason = ev.high_risk_reason || ev.message || "Auto-approves in 2.5s. Press Esc to cancel.";
 
   el.highRiskAction.textContent = highRisk.action;
@@ -2071,387 +1511,31 @@ function startHighRisk(ev: OrchestratorEvent): void {
   el.highRiskApprove.disabled = false;
   el.highRiskReject.disabled = false;
   el.highRiskCard.hidden = false;
-  el.viewportFrame.classList.add("viewport-frame--risk");
-  renderHeaderStatus();
+  renderCommandBar();
 }
 
 function clearHighRisk(): void {
   highRisk.active = false;
   highRisk.submitted = false;
-  agentCursor.risk = false;
   el.highRiskApprove.disabled = false;
   el.highRiskReject.disabled = false;
   el.highRiskCard.hidden = true;
-  el.viewportFrame.classList.remove("viewport-frame--risk");
-  renderHeaderStatus();
-}
-
-function truncateText(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen - 1)}…`;
-}
-
-function formatActionLine(raw: string): string {
-  const line = raw.trim();
-  if (!line) return "";
-
-  if (line === "done") return "Done";
-  if (line === "ask") return "Ask";
-  if (line.startsWith("ask ")) {
-    const reason = line.slice(4).trim();
-    return reason ? `Ask: ${reason}` : "Ask";
-  }
-  if (line.startsWith("type ")) {
-    return `Type "${truncateText(line.slice(5), 72)}"`;
-  }
-  if (line.startsWith("key ")) {
-    return `Key ${line.slice(4).trim()}`;
-  }
-  if (line.startsWith("open ")) {
-    const target = line.slice(5).trim();
-    return target ? `Open "${truncateText(target, 48)}"` : "Open";
-  }
-
-  const parts = line.split(/\s+/);
-  const verb = parts[0];
-  switch (verb) {
-    case "click":
-      return parts.length >= 3 ? `Click ${parts[1]}, ${parts[2]}` : line;
-    case "click!":
-      return parts.length >= 3 ? `Click ${parts[1]}, ${parts[2]} (high-risk)` : line;
-    case "dbl":
-      return parts.length >= 3 ? `Double-click ${parts[1]}, ${parts[2]}` : line;
-    case "rclick":
-      return parts.length >= 3 ? `Right-click ${parts[1]}, ${parts[2]}` : line;
-    case "hover":
-      return parts.length >= 3 ? `Hover ${parts[1]}, ${parts[2]}` : line;
-    case "drag":
-      return parts.length >= 5 ? `Drag ${parts[1]}, ${parts[2]} → ${parts[3]}, ${parts[4]}` : line;
-    case "scroll": {
-      if (parts.length < 4) return line;
-      const dy = Number.parseInt(parts[3], 10);
-      if (!Number.isFinite(dy)) return line;
-      return dy >= 0 ? `Scroll ↓ ${Math.abs(dy)}px` : `Scroll ↑ ${Math.abs(dy)}px`;
-    }
-    case "hscroll": {
-      if (parts.length < 4) return line;
-      const dx = Number.parseInt(parts[3], 10);
-      if (!Number.isFinite(dx)) return line;
-      return dx >= 0 ? `Scroll → ${Math.abs(dx)}px` : `Scroll ← ${Math.abs(dx)}px`;
-    }
-    case "zoom":
-      return parts.length >= 5 ? `Zoom ${parts[1]}, ${parts[2]} – ${parts[3]}, ${parts[4]}` : line;
-    case "wait": {
-      if (parts.length < 2) return "Wait (auto)";
-      const ms = Number.parseInt(parts[1], 10);
-      if (!Number.isFinite(ms) || ms <= 0) return "Wait (auto)";
-      return ms % 1000 === 0 ? `Wait (up to ${ms / 1000}s)` : `Wait (up to ${(ms / 1000).toFixed(1)}s)`;
-    }
-    default:
-      return line;
-  }
-}
-
-function prepareTranscriptAppend(): boolean {
-  const empty = el.transcriptList.querySelector(".transcript-empty");
-  if (empty) {
-    empty.remove();
-  }
-  return el.transcriptList.scrollHeight - el.transcriptList.scrollTop - el.transcriptList.clientHeight < 48;
-}
-
-function finalizeTranscriptAppend(shouldStickBottom: boolean): void {
-  while (el.transcriptList.children.length > MAX_TRANSCRIPT_BLOCKS) {
-    const first = el.transcriptList.firstElementChild;
-    if (first && currentTurnItemsEl && first.contains(currentTurnItemsEl)) {
-      currentTurnItemsEl = null;
-      currentTurnNumber = 0;
-    }
-    if (first && activeVoiceBubble && first.contains(activeVoiceBubble.bodyEl)) {
-      activeVoiceBubble = null;
-    }
-    first?.remove();
-  }
-  if (shouldStickBottom) {
-    el.transcriptList.scrollTop = el.transcriptList.scrollHeight;
-  }
-}
-
-function closeActiveVoiceBubble(): void {
-  activeVoiceBubble = null;
-}
-
-function mergeVoiceTranscriptChunk(prevRaw: string, nextRaw: string): string {
-  const trimmedNext = nextRaw.trim();
-  const trimmedPrev = prevRaw.trim();
-  if (!trimmedPrev) return trimmedNext;
-  if (!trimmedNext) return trimmedPrev;
-
-  if (trimmedNext.startsWith(trimmedPrev) && trimmedNext.length >= trimmedPrev.length) {
-    return trimmedNext;
-  }
-  if (/^[.,!?;:%)\]}’']/.test(trimmedNext) || /[(\[{“"'/-]$/.test(trimmedPrev)) {
-    return trimmedPrev + trimmedNext;
-  }
-  if (/[\u3040-\u9fff]$/.test(trimmedPrev) && /^[\u3040-\u9fff]/.test(trimmedNext)) {
-    return trimmedPrev + trimmedNext;
-  }
-  return `${trimmedPrev} ${trimmedNext}`;
-}
-
-function appendVoiceTranscript(role: "user" | "agent", rawMessage: string): void {
-  if (!rawMessage || !rawMessage.trim()) return;
-  const now = performance.now();
-  const shouldStickBottom = prepareTranscriptAppend();
-
-  if (
-    activeVoiceBubble &&
-    activeVoiceBubble.role === role &&
-    el.transcriptList.lastElementChild?.contains(activeVoiceBubble.bodyEl) &&
-    now - activeVoiceBubble.updatedAt < 4500
-  ) {
-    activeVoiceBubble.rawText = mergeVoiceTranscriptChunk(
-      activeVoiceBubble.rawText,
-      rawMessage
-    );
-    activeVoiceBubble.updatedAt = now;
-    const display = activeVoiceBubble.rawText.trim();
-    activeVoiceBubble.bodyEl.textContent = display;
-    if (role === "agent") {
-      setHudThought(display, true);
-    }
-    finalizeTranscriptAppend(shouldStickBottom);
-    return;
-  }
-
-  currentTurnNumber = 0;
-  currentTurnItemsEl = null;
-
-  const block = document.createElement("div");
-  block.className = role === "user" ? "transcript-user transcript-user--voice" : "transcript-agent-voice";
-
-  const label = document.createElement("div");
-  label.className = "transcript-voice-label";
-  label.textContent = role === "user" ? "🎤 You" : "🔊 Hachimi";
-
-  const body = document.createElement("div");
-  body.className = "transcript-voice-text";
-  const clean = rawMessage.trim();
-  body.textContent = clean;
-
-  block.appendChild(label);
-  block.appendChild(body);
-  el.transcriptList.appendChild(block);
-
-  activeVoiceBubble = {
-    role,
-    rawText: rawMessage,
-    bodyEl: body,
-    updatedAt: now,
-  };
-
-  if (role === "agent") {
-    setHudThought(clean, true);
-  }
-
-  finalizeTranscriptAppend(shouldStickBottom);
-}
-
-function appendUserTranscript(text: string, steered = false): void {
-  const clean = text.trim();
-  if (!clean) return;
-  closeActiveVoiceBubble();
-  const shouldStickBottom = prepareTranscriptAppend();
-
-  currentTurnNumber = 0;
-  currentTurnItemsEl = null;
-
-  const block = document.createElement("div");
-  block.className = "transcript-user";
-
-  const label = document.createElement("div");
-  label.className = "transcript-user-label";
-  label.textContent = steered ? "You · Steered" : "You";
-
-  const body = document.createElement("div");
-  body.className = "transcript-user-text";
-  body.textContent = clean;
-
-  block.appendChild(label);
-  block.appendChild(body);
-  el.transcriptList.appendChild(block);
-
-  finalizeTranscriptAppend(shouldStickBottom);
-}
-
-function ensureTurnItemsContainer(turn: number): HTMLElement {
-  closeActiveVoiceBubble();
-  if (turn > 0 && currentTurnNumber === turn && currentTurnItemsEl) {
-    return currentTurnItemsEl;
-  }
-  if (turn <= 0 && currentTurnItemsEl) {
-    return currentTurnItemsEl;
-  }
-
-  const group = document.createElement("div");
-  group.className = "transcript-turn";
-
-  if (turn > 0) {
-    const label = document.createElement("div");
-    label.className = "transcript-turn-label";
-    label.textContent = `Turn ${turn}`;
-    group.appendChild(label);
-  }
-
-  const items = document.createElement("div");
-  items.className = "transcript-turn-items";
-  group.appendChild(items);
-  el.transcriptList.appendChild(group);
-
-  currentTurnNumber = turn > 0 ? turn : currentTurnNumber;
-  currentTurnItemsEl = items;
-  return items;
-}
-
-let activeWaitItemEl: HTMLElement | null = null;
-let activeWaitItemTurn = 0;
-
-function appendTranscriptAction(text: string, turn: number, extraClass = ""): HTMLElement | null {
-  const clean = text.trim();
-  if (!clean) return null;
-  const shouldStickBottom = prepareTranscriptAppend();
-  const container = ensureTurnItemsContainer(turn);
-
-  const item = document.createElement("div");
-  item.className = extraClass ? `transcript-action ${extraClass}` : "transcript-action";
-  item.textContent = clean;
-  container.appendChild(item);
-
-  finalizeTranscriptAppend(shouldStickBottom);
-  return item;
-}
-
-function appendTranscriptNote(
-  text: string,
-  turn: number,
-  variant: "muted" | "done" | "risk" | "err" | "thought" = "muted"
-): void {
-  const clean = text.trim();
-  if (!clean) return;
-  const shouldStickBottom = prepareTranscriptAppend();
-  const container = ensureTurnItemsContainer(turn);
-
-  const item = document.createElement("div");
-  item.className = variant === "muted" ? "transcript-note" : `transcript-note transcript-note--${variant}`;
-  item.textContent = clean;
-  container.appendChild(item);
-
-  finalizeTranscriptAppend(shouldStickBottom);
-}
-
-function setHudThought(text: string | null, isVoiceCaption = false): void {
-  if (hudCaptionClearTimer !== undefined) {
-    window.clearTimeout(hudCaptionClearTimer);
-    hudCaptionClearTimer = undefined;
-  }
-  const clean = (text || "").trim();
-  if (!clean) {
-    el.hudThought.hidden = true;
-    el.hudThoughtText.textContent = "";
-    el.hudThoughtDot.classList.remove("hud-thought-dot--voice");
-    return;
-  }
-  el.hudThoughtDot.classList.toggle("hud-thought-dot--voice", isVoiceCaption);
-  el.hudThoughtText.textContent = clean;
-  el.hudThought.hidden = false;
-
-  if (isVoiceCaption) {
-    hudCaptionClearTimer = window.setTimeout(() => {
-      if (!isPlayingAgentAudio()) {
-        el.hudThought.hidden = true;
-        el.hudThoughtText.textContent = "";
-      }
-    }, 4200);
-  }
-}
-
-function renderNoteIfFresh(note: string | undefined, turn: number): void {
-  const clean = (note || "").trim();
-  if (!clean) return;
-  const key = `${turn}:${clean}`;
-  if (key === lastRenderedNoteKey) return;
-  lastRenderedNoteKey = key;
-  setHudThought(clean, false);
-  appendTranscriptNote(clean, turn, "thought");
-}
-
-function renderActionIfFresh(lineRaw: string | undefined, turn: number): void {
-  const line = (lineRaw || "").trim();
-  if (
-    !line ||
-    line === "done" ||
-    line === "ask" ||
-    line.startsWith("ask ") ||
-    line.startsWith("zoom ") ||
-    line === "point_at" ||
-    line.startsWith("point_at ") ||
-    line === "wait" ||
-    line.startsWith("wait ")
-  ) {
-    return;
-  }
-  const key = `${turn}:${line}`;
-  if (key === lastRenderedActionKey) return;
-  lastRenderedActionKey = key;
-  appendTranscriptAction(formatActionLine(line), turn);
+  renderCommandBar();
 }
 
 function handleOrchestratorEvent(ev: OrchestratorEvent): void {
   if (!ev) return;
-
   const evType = (ev.type || "").toLowerCase();
 
-  if (evType === "models_updated" || evType === "status_updated" || evType === "display_updated") {
+  if (evType === "status_updated" || evType === "display_updated") {
     void fetchStatusSnapshot();
-    return;
-  }
-
-  if (evType === "portal_cursor") {
-    if (ev.portal_active && humanControl) {
-      const wasPressed = portalCursor.pressed;
-      const { nx, ny } = normalizeCoord(ev.cursor_x ?? 0, ev.cursor_y ?? 0);
-      portalActive = true;
-      el.viewportFrame.classList.add("viewport-frame--portal");
-      portalCursor.visible = true;
-      portalCursor.nx = nx;
-      portalCursor.ny = ny;
-      portalCursor.pressed = Boolean(ev.portal_pressed);
-      if (!wasPressed && portalCursor.pressed) {
-        pushClickRingNormalized(nx, ny, "human");
-      }
-    } else {
-      clearPortalState(!ev.portal_active);
-    }
     return;
   }
 
   eventSeq += 1;
 
-  if (typeof ev.live_connected === "boolean") {
-    liveConnected = ev.live_connected;
-  }
   if (ev.live_mode === "silent" || ev.live_mode === "voice") {
     liveMode = ev.live_mode;
-    renderLiveMode();
-  }
-  if (typeof ev.latency_ms === "number" && ev.latency_ms > 0) {
-    latestLatencyMs = Math.round(ev.latency_ms);
-  }
-  if (ev.model && !el.modelSelect.disabled && el.modelSelect.value !== ev.model) {
-    const exists = Array.from(el.modelSelect.options).some((opt) => opt.value === ev.model);
-    if (exists) {
-      el.modelSelect.value = ev.model;
-    }
   }
   if (typeof ev.frame_epoch === "number" && ev.frame_epoch > 0 && ev.frame_epoch !== currentFrameEpoch) {
     currentFrameEpoch = ev.frame_epoch;
@@ -2460,38 +1544,31 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     }
   }
 
-  if (evType === "audio_out") {
-    if (ev.audio_pcm24k_b64) {
-      enqueueAudioOutChunk(ev.audio_pcm24k_b64);
-    }
-    if (ev.state) {
-      applyControlState(ev.state, undefined, ev.has_active_task);
-    } else {
-      renderLiveTelemetry();
-    }
-    return;
-  }
-
   if (ev.audio_pcm24k_b64) {
     enqueueAudioOutChunk(ev.audio_pcm24k_b64);
+  }
+  if (evType === "audio_out") {
+    if (ev.state) controlState = ev.state;
+    if (typeof ev.has_active_task === "boolean") hasActiveTask = ev.has_active_task;
+    renderCommandBar();
+    return;
   }
 
   if (evType === "audio_interrupted") {
     flushAudioPlayback();
-    closeActiveVoiceBubble();
-    setHudThought(null);
-    if (ev.state) {
-      applyControlState(ev.state, undefined, ev.has_active_task);
-    } else {
-      renderLiveTelemetry();
-    }
+    closeStreamingBubbles();
+    if (ev.state) controlState = ev.state;
+    if (typeof ev.has_active_task === "boolean") hasActiveTask = ev.has_active_task;
+    renderCommandBar();
     return;
   }
 
-  const stateLower = (ev.state || "").toLowerCase();
+  if (ev.state) {
+    controlState = ev.state;
+  }
+  const stateLower = controlState.toLowerCase();
   if (typeof ev.has_active_task === "boolean") {
     hasActiveTask = ev.has_active_task;
-    syncControlButtons();
   }
   if (
     evType === "done" ||
@@ -2502,515 +1579,105 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     stateLower === "idle"
   ) {
     hasActiveTask = false;
-    syncControlButtons();
   }
 
-  const turn = ev.turn || 0;
-
-  if (ev.state) {
-    applyControlState(ev.state);
-  } else {
-    renderLiveTelemetry();
-  }
-
-  if (evType === "high_risk_approved" || evType === "high_risk_rejected" || evType.includes("canceled")) {
+  if (evType === "high_risk_approved" || evType === "high_risk_rejected") {
     clearHighRisk();
-  } else if (evType === "high_risk" || (isRiskState(ev.state || "") && !highRisk.active && (ev.high_risk_action || ev.action_line))) {
+  } else if (evType === "high_risk" || (isRiskState(controlState) && !highRisk.active && (ev.high_risk_action || ev.action_line))) {
     startHighRisk(ev);
   }
 
   if (evType !== "point_at" && ev.has_cursor && ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
-    scheduleAgentCursor(ev);
-  }
-
-  if (
-    evType === "done" ||
-    evType === "stopped" ||
-    evType === "idle" ||
-    evType === "human_active" ||
-    evType === "paused" ||
-    evType === "error" ||
-    evType === "high_risk" ||
-    stateLower === "done" ||
-    stateLower === "stopped"
-  ) {
-    setHudThought(null);
+    pushClickRing(ev.cursor_x, ev.cursor_y, evType === "high_risk");
   }
 
   switch (evType) {
-    case "voice_user": {
-      if (ev.message) {
-        appendVoiceTranscript("user", ev.message);
-      }
+    case "voice_user":
+      if (ev.message) pushMessageEntry("You", ev.message, "user");
       break;
-    }
 
-    case "voice_agent": {
-      if (ev.message) {
-        appendVoiceTranscript("agent", ev.message);
-      }
+    case "voice_agent":
+      if (ev.message) pushMessageEntry("AI", ev.message, "agent");
       break;
-    }
 
     case "transcript": {
-      const roleRaw = (ev.transcript_role || "").toLowerCase();
+      const role = (ev.transcript_role || "").toLowerCase() === "user" ? "user" : "agent";
       if (ev.message) {
-        appendVoiceTranscript(roleRaw === "user" ? "user" : "agent", ev.message);
+        pushMessageEntry(role === "user" ? "You" : "AI", ev.message, role);
       }
       break;
     }
 
-    case "turn_complete": {
-      closeActiveVoiceBubble();
+    case "turn_complete":
+      closeStreamingBubbles();
+      liveVoiceCaption = "";
       break;
-    }
-
-    case "point_at": {
-      if (ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
-        const label = (ev.message || ev.note || "").trim();
-        scheduleAgentCursor(ev);
-        showPointAtCallout(ev.cursor_x, ev.cursor_y, label);
-        const summary = label
-          ? `📍 ${label}`
-          : `📍 Pointed at ${ev.cursor_x}, ${ev.cursor_y}`;
-        appendTranscriptAction(summary, turn, "transcript-action--point");
-      }
-      break;
-    }
-
-    case "thought": {
-      const msg = (ev.message || ev.note || "").trim();
-      if (msg) {
-        lastRenderedNoteKey = `${turn}:${msg}`;
-        setHudThought(msg, false);
-        appendTranscriptNote(msg, turn, "thought");
-      }
-      break;
-    }
 
     case "instruction":
     case "steered": {
-      lastRenderedNoteKey = "";
-      lastRenderedActionKey = "";
       const msg = (ev.message || "").trim();
       if (msg) {
         const idx = pendingUserMessages.indexOf(msg);
         if (idx !== -1) {
           pendingUserMessages.splice(idx, 1);
         } else {
-          appendUserTranscript(msg, evType === "steered");
+          pushMessageEntry("You", msg);
         }
       }
       break;
     }
 
-    case "action_parsed": {
-      fadeOutPointAtEarly();
-      renderNoteIfFresh(ev.note, turn);
-      renderActionIfFresh(ev.action_line, turn);
-      break;
-    }
-
-    case "executing":
-    case "acting": {
-      fadeOutPointAtEarly();
-      renderNoteIfFresh(ev.note, turn);
-      const line = (ev.action_line || "").trim();
-      if (line === "wait" || line.startsWith("wait ")) {
-        activeWaitItemEl = appendTranscriptAction(formatActionLine(line), turn);
-        activeWaitItemTurn = turn;
-      } else {
-        renderActionIfFresh(line, turn);
+    case "point_at":
+      if (ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
+        const label = (ev.message || ev.note || "").trim();
+        showPointAtCallout(ev.cursor_x, ev.cursor_y, label);
       }
+      updateTurnFromEvent(ev);
       break;
-    }
 
-    case "zoom": {
-      fadeOutPointAtEarly();
-      renderNoteIfFresh(ev.note, turn);
-      appendTranscriptAction(formatActionLine(ev.action_line || "zoom"), turn);
+    case "thought":
+    case "action_parsed":
+    case "executing":
+    case "acting":
+    case "zoom":
+    case "chunk_done":
+      updateTurnFromEvent(ev);
       break;
-    }
 
     case "ask": {
-      renderNoteIfFresh(ev.note, turn);
-      const reason = (ev.message || "").trim();
-      appendTranscriptAction(reason ? `Ask: ${reason}` : formatActionLine(ev.action_line || "ask"), turn);
+      closeStreamingBubbles();
+      const q = (ev.message || ev.note || "Confirmation required").trim();
+      pushMessageEntry("Ask", q);
       break;
     }
 
     case "done": {
-      fadeOutPointAtEarly();
-      closeActiveVoiceBubble();
-      agentWaypoints.length = 0;
-      activeWaitItemEl = null;
-      activeWaitItemTurn = 0;
-      const msg = (ev.message || "").trim();
-      appendTranscriptNote(msg && msg.toLowerCase() !== "done" ? `Done — ${msg}` : "Done", turn, "done");
+      closeStreamingBubbles();
+      pointAtCallout = null;
+      const summary = (ev.message || "").trim();
+      pushMessageEntry("AI", summary && summary.toLowerCase() !== "done" ? summary : "Task completed.");
       break;
     }
 
-    case "chunk_done": {
-      const line = (ev.action_line || "").trim();
-      if (line === "wait" || line.startsWith("wait ")) {
-        const elapsedMs = typeof ev.latency_ms === "number" ? ev.latency_ms : 0;
-        const label =
-          elapsedMs > 0 && elapsedMs < 100
-            ? "Waited <0.1s"
-            : elapsedMs >= 100
-              ? `Waited ${(elapsedMs / 1000).toFixed(1)}s`
-              : "Waited";
-        if (activeWaitItemEl && activeWaitItemTurn === turn) {
-          activeWaitItemEl.textContent = label;
-        } else {
-          appendTranscriptAction(label, turn);
-        }
-        activeWaitItemEl = null;
-        activeWaitItemTurn = 0;
-      }
-      if ((ev.frame_status || "").toUpperCase() === "NO_CHANGE") {
-        appendTranscriptNote("No visual change", turn, "muted");
-      }
+    case "stopped":
+      flushAudioPlayback();
+      closeStreamingBubbles();
+      pointAtCallout = null;
+      pushMessageEntry("System", "Stopped");
       break;
-    }
-
-    case "high_risk": {
-      const formatted = formatActionLine(ev.high_risk_action || ev.action_line || "");
-      appendTranscriptNote(formatted ? `Confirm: ${formatted}` : "High-risk confirmation", turn, "risk");
-      break;
-    }
-
-    case "high_risk_approved": {
-      appendTranscriptNote("High-risk confirmed", turn, "muted");
-      break;
-    }
-
-    case "high_risk_rejected": {
-      appendTranscriptNote("High-risk cancelled", turn, "risk");
-      break;
-    }
 
     case "error": {
-      closeActiveVoiceBubble();
-      const msg = (ev.message || "Unexpected error").trim();
-      appendTranscriptNote(`Error: ${msg}`, turn, "err");
+      closeStreamingBubbles();
+      const errMsg = (ev.message || "Unexpected error").trim();
+      pushMessageEntry("Error", errMsg);
       break;
     }
 
-    case "paused": {
-      const msg = (ev.message || "").trim();
-      if (msg) {
-        appendTranscriptNote(msg, turn, "muted");
-      }
+    default:
       break;
-    }
-
-    case "stopped": {
-      flushAudioPlayback();
-      fadeOutPointAtEarly();
-      closeActiveVoiceBubble();
-      agentWaypoints.length = 0;
-      activeWaitItemEl = null;
-      activeWaitItemTurn = 0;
-      appendTranscriptNote("Stopped", turn, "muted");
-      break;
-    }
-
-    default: {
-      if (ev.note) {
-        renderNoteIfFresh(ev.note, turn);
-      }
-      break;
-    }
-  }
-}
-
-function normalizeWindow(raw: RawWindowInfo): NormalizedWindow {
-  return {
-    id: raw.window_id ?? raw.WindowID ?? raw.windowId ?? 0,
-    pid: raw.pid ?? raw.PID ?? 0,
-    appName: raw.app_name ?? raw.AppName ?? raw.appName ?? "App",
-    title: raw.title ?? raw.Title ?? "",
-    onVirtual: Boolean(raw.on_virtual ?? raw.on_virtual_display ?? raw.OnVirtual ?? raw.onVirtual),
-    thumbnailB64: (raw.thumbnail_b64 ?? raw.ThumbnailB64 ?? raw.thumbnailB64 ?? "").trim(),
-  };
-}
-
-function createFallbackElement(appName: string): HTMLElement {
-  const fallback = document.createElement("div");
-  fallback.className = "window-card-fallback";
-
-  const initial = document.createElement("span");
-  initial.className = "window-card-initial";
-  initial.textContent = appName.trim().charAt(0).toUpperCase() || "?";
-
-  const label = document.createElement("span");
-  label.className = "window-card-fallback-name";
-  label.textContent = appName;
-
-  fallback.appendChild(initial);
-  fallback.appendChild(label);
-  return fallback;
-}
-
-function createThumbElement(win: NormalizedWindow, showBadge: boolean): HTMLElement {
-  const thumb = document.createElement("div");
-  thumb.className = "window-card-thumb";
-
-  if (win.thumbnailB64) {
-    const img = document.createElement("img");
-    img.className = "window-card-img";
-    img.alt = "";
-    img.draggable = false;
-    img.src = `data:image/jpeg;base64,${win.thumbnailB64}`;
-    img.addEventListener("error", () => {
-      img.replaceWith(createFallbackElement(win.appName));
-    });
-    thumb.appendChild(img);
-  } else {
-    thumb.appendChild(createFallbackElement(win.appName));
   }
 
-  if (showBadge && win.onVirtual) {
-    const badge = document.createElement("span");
-    badge.className = "window-badge";
-    badge.textContent = "In Display";
-    thumb.appendChild(badge);
-  }
-
-  return thumb;
-}
-
-function isPointInsideViewport(clientX: number, clientY: number): boolean {
-  const rect = el.viewportFrame.getBoundingClientRect();
-  return clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
-}
-
-async function moveWindow(win: NormalizedWindow, toVirtual: boolean): Promise<void> {
-  if (movingWindowIds.has(win.id)) return;
-  movingWindowIds.add(win.id);
-  try {
-    await rpc("MoveWindow", win.id, toVirtual);
-    showToast(toVirtual ? `Moved ${win.appName} to display` : `Removed ${win.appName} from display`);
-    if (toVirtual && !streamLive) {
-      startStreamLoop(true);
-    }
-    await refreshWindows();
-  } catch (err) {
-    const msg = formatError(err);
-    showError(msg);
-    showToast(msg, true);
-  } finally {
-    movingWindowIds.delete(win.id);
-  }
-}
-
-function startWindowDrag(e: PointerEvent, win: NormalizedWindow, cardEl: HTMLElement): void {
-  if (e.button !== 0 || dragState !== null) return;
-  if ((e.target as HTMLElement | null)?.closest("button")) return;
-
-  e.preventDefault();
-
-  try {
-    cardEl.setPointerCapture(e.pointerId);
-  } catch {
-  }
-
-  const state: WindowDragState = {
-    win,
-    pointerId: e.pointerId,
-    startX: e.clientX,
-    startY: e.clientY,
-    active: false,
-    cardEl,
-    ghostEl: null,
-    overViewport: false,
-  };
-  dragState = state;
-
-  const updateGhostPos = (clientX: number, clientY: number): void => {
-    if (!state.ghostEl) return;
-    state.ghostEl.style.transform = `translate3d(${Math.round(clientX - 88)}px, ${Math.round(clientY - 56)}px, 0)`;
-  };
-
-  const onPointerMove = (ev: PointerEvent): void => {
-    if (ev.pointerId !== state.pointerId) return;
-
-    if (!state.active) {
-      if (Math.hypot(ev.clientX - state.startX, ev.clientY - state.startY) <= DRAG_THRESHOLD_PX) {
-        return;
-      }
-      state.active = true;
-      state.cardEl.classList.add("window-card--dragging");
-
-      const ghost = document.createElement("div");
-      ghost.className = "drag-ghost";
-      ghost.appendChild(createThumbElement(state.win, false));
-      const appLabel = document.createElement("div");
-      appLabel.className = "drag-ghost-app";
-      appLabel.textContent = state.win.appName;
-      ghost.appendChild(appLabel);
-      document.body.appendChild(ghost);
-      state.ghostEl = ghost;
-    }
-
-    updateGhostPos(ev.clientX, ev.clientY);
-    const over = isPointInsideViewport(ev.clientX, ev.clientY);
-    if (over !== state.overViewport) {
-      state.overViewport = over;
-      el.viewportFrame.classList.toggle("viewport-frame--drop-target", over);
-    }
-  };
-
-  let finished = false;
-  const cleanup = (ev: PointerEvent | null, committed: boolean): void => {
-    if (finished) return;
-    if (ev && ev.pointerId !== state.pointerId) return;
-    finished = true;
-
-    window.removeEventListener("pointermove", onPointerMove);
-    window.removeEventListener("pointerup", onPointerUp);
-    window.removeEventListener("pointercancel", onPointerCancel);
-    window.removeEventListener("blur", onBlur);
-    document.removeEventListener("keydown", onKeyDown, true);
-
-    try {
-      if (state.cardEl.hasPointerCapture(state.pointerId)) {
-        state.cardEl.releasePointerCapture(state.pointerId);
-      }
-    } catch {
-    }
-
-    state.cardEl.classList.remove("window-card--dragging");
-    state.ghostEl?.remove();
-    state.ghostEl = null;
-    el.viewportFrame.classList.remove("viewport-frame--drop-target");
-    if (dragState === state) {
-      dragState = null;
-    }
-
-    if (!committed || !ev) return;
-
-    if (state.active) {
-      if (isPointInsideViewport(ev.clientX, ev.clientY)) {
-        void moveWindow(state.win, true);
-      }
-    } else {
-      void moveWindow(state.win, true);
-    }
-  };
-
-  const onPointerUp = (ev: PointerEvent): void => cleanup(ev, true);
-  const onPointerCancel = (ev: PointerEvent): void => cleanup(ev, false);
-  const onBlur = (): void => cleanup(null, false);
-  const onKeyDown = (ev: KeyboardEvent): void => {
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      ev.stopPropagation();
-      cleanup(null, false);
-    }
-  };
-
-  window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("pointercancel", onPointerCancel);
-  window.addEventListener("blur", onBlur);
-  document.addEventListener("keydown", onKeyDown, true);
-}
-
-async function refreshWindows(): Promise<number> {
-  const gen = ++refreshWindowsGen;
-  try {
-    const rawList = await rpc<RawWindowInfo[]>("ListWindows");
-    if (gen !== refreshWindowsGen) return lastVirtualWindowCount;
-    const list = (rawList || []).map(normalizeWindow).filter((w) => w.id > 0);
-    const virtualCount = list.filter((w) => w.onVirtual).length;
-    lastVirtualWindowCount = virtualCount;
-    el.windowShelfBtn.textContent = virtualCount > 0 ? `Windows (${virtualCount})` : "Windows";
-
-    el.windowShelfList.innerHTML = "";
-    if (list.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "window-shelf-empty";
-      empty.textContent = "No movable windows found";
-      el.windowShelfList.appendChild(empty);
-      return virtualCount;
-    }
-
-    list.sort((a, b) => Number(b.onVirtual) - Number(a.onVirtual) || a.appName.localeCompare(b.appName));
-
-    for (const win of list) {
-      const card = document.createElement("div");
-      card.className = win.onVirtual ? "window-card window-card--virtual" : "window-card";
-
-      card.appendChild(createThumbElement(win, true));
-
-      const footer = document.createElement("div");
-      footer.className = "window-card-footer";
-
-      const meta = document.createElement("div");
-      meta.className = "window-card-meta";
-
-      const app = document.createElement("div");
-      app.className = "window-card-app";
-      app.textContent = win.appName;
-
-      const title = document.createElement("div");
-      title.className = "window-card-title";
-      title.textContent = win.title || `Window #${win.id}`;
-
-      meta.appendChild(app);
-      meta.appendChild(title);
-      footer.appendChild(meta);
-
-      const actionBtn = document.createElement("button");
-      actionBtn.type = "button";
-      actionBtn.className = win.onVirtual ? "window-card-btn" : "window-card-btn window-card-btn--hover";
-      actionBtn.textContent = win.onVirtual ? "Remove" : "Move";
-      actionBtn.disabled = movingWindowIds.has(win.id);
-      actionBtn.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        if (movingWindowIds.has(win.id)) return;
-        actionBtn.disabled = true;
-        try {
-          await moveWindow(win, !win.onVirtual);
-        } finally {
-          actionBtn.disabled = movingWindowIds.has(win.id);
-        }
-      });
-      footer.appendChild(actionBtn);
-
-      card.appendChild(footer);
-
-      if (!win.onVirtual) {
-        card.addEventListener("pointerdown", (ev) => startWindowDrag(ev, win, card));
-      }
-
-      el.windowShelfList.appendChild(card);
-    }
-
-    return virtualCount;
-  } catch (err) {
-    if (gen !== refreshWindowsGen) return lastVirtualWindowCount;
-    el.windowShelfList.innerHTML = "";
-    const empty = document.createElement("div");
-    empty.className = "window-shelf-empty";
-    empty.textContent = `Failed to list windows: ${formatError(err)}`;
-    el.windowShelfList.appendChild(empty);
-    return 0;
-  }
-}
-
-function setWindowShelfOpen(open: boolean, skipRefresh = false): void {
-  const changed = Boolean(el.windowShelf.hidden) !== !open;
-  el.windowShelf.hidden = !open;
-  el.windowShelfBtn.setAttribute("aria-expanded", String(open));
-  if (changed) {
-    exitPortalOnLayoutChange();
-  }
-  if (open && !skipRefresh) {
-    void refreshWindows();
-  }
+  renderCommandBar();
 }
 
 function syncDisplayDimensions(width: number, height: number): void {
@@ -3018,7 +1685,6 @@ function syncDisplayDimensions(width: number, height: number): void {
     displayWidth = width;
     displayHeight = height;
     el.viewportFrame.style.setProperty("--display-aspect", String(displayWidth / displayHeight));
-    renderHeaderStatus();
   }
 }
 
@@ -3046,7 +1712,7 @@ async function renderFrameBlob(blob: Blob): Promise<void> {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const image = new Image();
       image.onload = () => resolve(image);
-      image.onerror = () => reject(new Error("Failed to decode preview frame"));
+      image.onerror = () => reject(new Error("Frame decode failed"));
       image.src = objectURL;
     });
     const w = img.naturalWidth || img.width;
@@ -3066,13 +1732,13 @@ async function renderFrameBlob(blob: Blob): Promise<void> {
 
 function markStreamLive(): void {
   streamLive = true;
-  el.viewportCanvas.classList.add("stream-canvas--live");
+  el.viewportCanvas.classList.add("viewport-canvas--live");
   el.viewportPlaceholder.classList.add("viewport-placeholder--hidden");
 }
 
 function markStreamOffline(): void {
   streamLive = false;
-  el.viewportCanvas.classList.remove("stream-canvas--live");
+  el.viewportCanvas.classList.remove("viewport-canvas--live");
   el.viewportPlaceholder.classList.remove("viewport-placeholder--hidden");
 }
 
@@ -3097,9 +1763,7 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 function startStreamLoop(resetSeq = false): void {
   streamGeneration += 1;
   const gen = streamGeneration;
-  if (streamAbort) {
-    streamAbort.abort();
-  }
+  streamAbort?.abort();
   const controller = new AbortController();
   streamAbort = controller;
   if (resetSeq) {
@@ -3114,9 +1778,7 @@ function startStreamLoop(resetSeq = false): void {
           cache: "no-store",
           signal: controller.signal,
         });
-        if (gen !== streamGeneration || controller.signal.aborted) {
-          return;
-        }
+        if (gen !== streamGeneration || controller.signal.aborted) return;
         if (res.status === 204) {
           consecutiveErrors = 0;
           continue;
@@ -3124,29 +1786,18 @@ function startStreamLoop(resetSeq = false): void {
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
         }
-        const seqHeader = res.headers.get("X-Frame-Seq");
-        const parsed = Number.parseInt(seqHeader || "", 10);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          streamLastSeq = parsed;
-        } else {
-          streamLastSeq += 1;
-        }
+        const parsed = Number.parseInt(res.headers.get("X-Frame-Seq") || "", 10);
+        streamLastSeq = Number.isFinite(parsed) && parsed > 0 ? parsed : streamLastSeq + 1;
         const blob = await res.blob();
-        if (gen !== streamGeneration || controller.signal.aborted) {
-          return;
-        }
+        if (gen !== streamGeneration || controller.signal.aborted) return;
         if (blob.size > 0) {
           await renderFrameBlob(blob);
-          if (gen !== streamGeneration || controller.signal.aborted) {
-            return;
-          }
+          if (gen !== streamGeneration || controller.signal.aborted) return;
           markStreamLive();
         }
         consecutiveErrors = 0;
       } catch {
-        if (gen !== streamGeneration || controller.signal.aborted) {
-          return;
-        }
+        if (gen !== streamGeneration || controller.signal.aborted) return;
         consecutiveErrors += 1;
         if (consecutiveErrors >= 5 && streamLive) {
           markStreamOffline();
@@ -3174,253 +1825,73 @@ function traceRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
-  width: number,
-  height: number,
-  radius: number
+  w: number,
+  h: number,
+  r: number
 ): void {
-  const r = Math.min(radius, width / 2, height / 2);
+  const rad = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + width, y, x + width, y + height, r);
-  ctx.arcTo(x + width, y + height, x, y + height, r);
-  ctx.arcTo(x, y + height, x, y, r);
-  ctx.arcTo(x, y, x + width, y, r);
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
   ctx.closePath();
-}
-
-function wrapCalloutText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
-  const words = text.split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [];
-  const lines: string[] = [];
-  let current = words[0];
-
-  for (let i = 1; i < words.length; i++) {
-    const candidate = `${current} ${words[i]}`;
-    if (ctx.measureText(candidate).width <= maxWidth) {
-      current = candidate;
-    } else {
-      lines.push(current);
-      current = words[i];
-      if (lines.length === 2) {
-        current = truncateText(`${current} ${words.slice(i + 1).join(" ")}`.trim(), 38);
-        break;
-      }
-    }
-  }
-  lines.push(current);
-  return lines.slice(0, 3);
-}
-
-function drawPointAtCallout(
-  ctx: CanvasRenderingContext2D,
-  callout: PointAtCallout,
-  now: number,
-  cssWidth: number,
-  cssHeight: number
-): void {
-  const age = now - callout.bornAt;
-  if (age >= callout.ttlMs) {
-    pointAtCallout = null;
-    return;
-  }
-
-  const fadeIn = Math.min(1, age / 150);
-  const fadeOut = Math.min(1, (callout.ttlMs - age) / 380);
-  const alpha = Math.max(0, Math.min(fadeIn, fadeOut));
-  if (alpha <= 0.01) return;
-
-  const cx = callout.nx * cssWidth;
-  const cy = callout.ny * cssHeight;
-
-  const pulseCycle = (age % 1200) / 1200;
-  const sonarRadius = 16 + (1 - (1 - pulseCycle) * (1 - pulseCycle)) * 24;
-  const sonarAlpha = (1 - pulseCycle) * 0.52 * alpha;
-  const coreRadius = 17 + Math.sin(age * 0.0065) * 1.6;
-
-  ctx.save();
-
-  const glow = ctx.createRadialGradient(cx, cy, 2, cx, cy, coreRadius + 8);
-  glow.addColorStop(0, `rgba(16, 185, 129, ${(0.18 * alpha).toFixed(3)})`);
-  glow.addColorStop(1, "rgba(16, 185, 129, 0)");
-  ctx.beginPath();
-  ctx.arc(cx, cy, coreRadius + 8, 0, Math.PI * 2);
-  ctx.fillStyle = glow;
-  ctx.fill();
-
-  ctx.beginPath();
-  ctx.arc(cx, cy, sonarRadius, 0, Math.PI * 2);
-  ctx.strokeStyle = `rgba(16, 185, 129, ${sonarAlpha.toFixed(3)})`;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
-  ctx.strokeStyle = `rgba(255, 255, 255, ${(0.88 * alpha).toFixed(3)})`;
-  ctx.lineWidth = 4.2;
-  ctx.stroke();
-
-  ctx.beginPath();
-  ctx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
-  ctx.strokeStyle = `rgba(5, 150, 105, ${(0.96 * alpha).toFixed(3)})`;
-  ctx.lineWidth = 2.2;
-  ctx.stroke();
-
-  if (callout.label) {
-    ctx.font = '500 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-    const maxTextWidth = Math.max(100, Math.min(256, cssWidth - 52));
-    const lines = wrapCalloutText(ctx, callout.label, maxTextWidth);
-    if (lines.length > 0) {
-      let measuredMax = 0;
-      for (const line of lines) {
-        measuredMax = Math.max(measuredMax, ctx.measureText(line).width);
-      }
-
-      const padX = 11;
-      const padY = 7;
-      const dotReserve = 13;
-      const lineHeight = 16;
-      const boxW = Math.ceil(measuredMax + padX * 2 + dotReserve);
-      const boxH = lines.length * lineHeight + padY * 2;
-      const gap = coreRadius + 12;
-
-      const placeBelow = cy - gap - boxH < 8;
-      const boxY = placeBelow
-        ? Math.min(cssHeight - boxH - 8, cy + gap)
-        : Math.max(8, cy - gap - boxH);
-      const boxX = Math.min(Math.max(8, cx - boxW / 2), Math.max(8, cssWidth - boxW - 8));
-
-      const stemY1 = placeBelow ? cy + coreRadius + 2 : cy - coreRadius - 2;
-      const stemY2 = placeBelow ? boxY : boxY + boxH;
-      const stemX = Math.min(Math.max(boxX + 12, cx), boxX + boxW - 12);
-
-      ctx.beginPath();
-      ctx.moveTo(cx, stemY1);
-      ctx.lineTo(stemX, stemY2);
-      ctx.strokeStyle = `rgba(5, 150, 105, ${(0.75 * alpha).toFixed(3)})`;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      traceRoundedRect(ctx, boxX, boxY, boxW, boxH, 8);
-      ctx.shadowColor = "rgba(15, 23, 42, 0.24)";
-      ctx.shadowBlur = 14;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 4;
-      ctx.fillStyle = "rgba(17, 17, 17, 0.92)";
-      ctx.fill();
-
-      ctx.shadowColor = "transparent";
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(boxX + padX + 3.5, boxY + padY + lineHeight / 2, 3.2, 0, Math.PI * 2);
-      ctx.fillStyle = "#34d399";
-      ctx.fill();
-
-      ctx.fillStyle = "#f8fafc";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      const textX = boxX + padX + dotReserve;
-      for (let i = 0; i < lines.length; i++) {
-        const lineY = boxY + padY + i * lineHeight + lineHeight / 2;
-        ctx.fillText(lines[i], textX, lineY);
-      }
-      ctx.restore();
-    }
-  }
-
-  ctx.restore();
 }
 
 function setupCanvasOverlay(): void {
   const ctx = el.overlayCanvas.getContext("2d");
   if (!ctx) return;
 
-  let cssWidth = 0;
-  let cssHeight = 0;
+  let cssW = 1;
+  let cssH = 1;
   let hadDrawing = false;
-  let lastFrameAt = 0;
-  let lastStaticSig = "";
 
   const resize = (): void => {
     const rect = el.viewportFrame.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    cssWidth = Math.max(1, rect.width);
-    cssHeight = Math.max(1, rect.height);
-    const targetW = Math.round(cssWidth * dpr);
-    const targetH = Math.round(cssHeight * dpr);
-    if (el.overlayCanvas.width !== targetW || el.overlayCanvas.height !== targetH) {
-      el.overlayCanvas.width = targetW;
-      el.overlayCanvas.height = targetH;
+    cssW = Math.max(1, rect.width);
+    cssH = Math.max(1, rect.height);
+    const tw = Math.round(cssW * dpr);
+    const th = Math.round(cssH * dpr);
+    if (el.overlayCanvas.width !== tw || el.overlayCanvas.height !== th) {
+      el.overlayCanvas.width = tw;
+      el.overlayCanvas.height = th;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    lastStaticSig = "";
   };
 
   resize();
   new ResizeObserver(resize).observe(el.viewportFrame);
 
   const render = (now: number): void => {
-    const dt = lastFrameAt > 0 ? Math.min(Math.max(now - lastFrameAt, 0), 100) : 16;
-    lastFrameAt = now;
+    if (highRisk.active && !highRisk.submitted) {
+      const remaining = Math.max(0, highRisk.durationMs - (now - highRisk.startedAt));
+      el.highRiskCountdown.textContent = `${(remaining / 1000).toFixed(1)}s`;
+      if (remaining <= 0) {
+        lockHighRiskSubmission();
+        void rpc("ApproveHighRisk")
+          .then(() => clearHighRisk())
+          .catch((err) => {
+            clearHighRisk();
+            showError(`Approve failed: ${formatError(err)}`);
+          });
+      }
+    }
 
-    const showDragPreview = humanControl && Boolean(viewportPress?.moved);
-    const showPortalCursor = humanControl && portalCursor.visible;
-    const active =
-      rings.length > 0 ||
-      pointAtCallout !== null ||
-      highRisk.active ||
-      agentCursor.visible ||
-      showDragPreview ||
-      showPortalCursor;
+    const dragActive = canInjectDirectInput() && Boolean(viewportPress?.moved);
+    const active = rings.length > 0 || pointAtCallout !== null || dragActive;
+
     if (!active) {
       if (hadDrawing) {
-        ctx.clearRect(0, 0, cssWidth, cssHeight);
+        ctx.clearRect(0, 0, cssW, cssH);
         hadDrawing = false;
-        lastStaticSig = "";
       }
       window.requestAnimationFrame(render);
       return;
     }
 
-    const agentIsMoving =
-      agentCursor.visible &&
-      (agentCursor.nx !== agentCursor.targetNx || agentCursor.ny !== agentCursor.targetNy);
-    const isDynamic =
-      rings.length > 0 ||
-      pointAtCallout !== null ||
-      highRisk.active ||
-      showDragPreview ||
-      showPortalCursor ||
-      agentWaypoints.length > 0 ||
-      agentIsMoving ||
-      (agentCursor.visible && (now < agentCursor.pressedUntil || agentCursor.dragFromNx !== null));
-
-    const lowerState = controlState.toLowerCase();
-    const isAiActive =
-      lowerState === "thinking" ||
-      lowerState === "acting" ||
-      lowerState === "executing" ||
-      pointAtCallout !== null ||
-      isRiskState(controlState) ||
-      highRisk.active;
-    const agentOpacity = isAiActive ? 1.0 : humanControl ? 0.35 : 0.55;
-
-    if (!isDynamic && agentCursor.visible) {
-      const staticSig = `${cssWidth}|${cssHeight}|${agentCursor.nx}|${agentCursor.ny}|${agentCursor.risk ? 1 : 0}|${agentOpacity}`;
-      if (hadDrawing && staticSig === lastStaticSig) {
-        window.requestAnimationFrame(render);
-        return;
-      }
-      lastStaticSig = staticSig;
-    } else {
-      lastStaticSig = "";
-    }
-
-    ctx.clearRect(0, 0, cssWidth, cssHeight);
+    ctx.clearRect(0, 0, cssW, cssH);
     hadDrawing = true;
 
     for (let i = rings.length - 1; i >= 0; i--) {
@@ -3430,230 +1901,71 @@ function setupCanvasOverlay(): void {
         rings.splice(i, 1);
         continue;
       }
-      const progress = age / RING_TTL_MS;
-      const eased = 1 - (1 - progress) * (1 - progress);
-      const radius = 6 + eased * 18;
-      const baseAlpha = r.variant === "risk" ? 0.8 : r.variant === "human" ? 0.65 : 0.55;
-      const alpha = (1 - progress) * baseAlpha;
+      const p = age / RING_TTL_MS;
+      const eased = 1 - (1 - p) * (1 - p);
+      const radius = 5 + eased * 16;
+      const alpha = (1 - p) * 0.65;
       ctx.beginPath();
-      ctx.arc(r.x * cssWidth, r.y * cssHeight, radius, 0, Math.PI * 2);
-      ctx.strokeStyle =
-        r.variant === "risk"
-          ? `rgba(220, 38, 38, ${alpha.toFixed(3)})`
-          : r.variant === "human"
-            ? `rgba(37, 99, 235, ${alpha.toFixed(3)})`
-            : `rgba(17, 17, 17, ${alpha.toFixed(3)})`;
+      ctx.arc(r.nx * cssW, r.ny * cssH, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = r.risk
+        ? `rgba(239, 68, 68, ${alpha.toFixed(3)})`
+        : `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
       ctx.lineWidth = 1.5;
       ctx.stroke();
     }
 
     if (pointAtCallout) {
-      drawPointAtCallout(ctx, pointAtCallout, now, cssWidth, cssHeight);
-    }
-
-    if (showDragPreview && viewportPress) {
-      const sx = viewportPress.startNx * cssWidth;
-      const sy = viewportPress.startNy * cssHeight;
-      const ex = viewportPress.currNx * cssWidth;
-      const ey = viewportPress.currNy * cssHeight;
-
-      ctx.save();
-      ctx.beginPath();
-      ctx.setLineDash([4, 3]);
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(ex, ey);
-      ctx.strokeStyle = "rgba(37, 99, 235, 0.78)";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      ctx.arc(sx, sy, 3, 0, Math.PI * 2);
-      ctx.fillStyle = "#2563eb";
-      ctx.fill();
-
-      ctx.beginPath();
-      ctx.arc(ex, ey, 3.5, 0, Math.PI * 2);
-      ctx.strokeStyle = "#2563eb";
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    if (highRisk.active) {
-      const elapsed = now - highRisk.startedAt;
-      const remaining = Math.max(0, highRisk.durationMs - elapsed);
-      const ratio = remaining / highRisk.durationMs;
-      el.highRiskCountdown.textContent = `${(remaining / 1000).toFixed(1)}s`;
-
-      if (remaining === 0 && !highRisk.submitted) {
-        lockHighRiskSubmission();
-        void rpc("ApproveHighRisk")
-          .then(() => clearHighRisk())
-          .catch((err) => {
-            clearHighRisk();
-            showError(`Auto-approve failed: ${formatError(err)}`);
-          });
-      }
-
-      const cx = highRisk.x * cssWidth;
-      const cy = highRisk.y * cssHeight;
-      const ringRadius = 20;
-
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(220, 38, 38, 0.2)";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringRadius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ratio);
-      ctx.strokeStyle = "rgba(220, 38, 38, 0.8)";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-    }
-
-    if (agentCursor.visible) {
-      const distBeforePop = Math.hypot(
-        agentCursor.targetNx - agentCursor.nx,
-        agentCursor.targetNy - agentCursor.ny
-      );
-      if (agentWaypoints.length > 0 && now >= agentWaypoints[0].minAt && distBeforePop < 0.02) {
-        const next = agentWaypoints.shift()!;
-        agentCursor.targetNx = next.nx;
-        agentCursor.targetNy = next.ny;
-        agentCursor.risk = next.risk;
-        if (next.dragFromNx !== undefined && next.dragFromNy !== undefined) {
-          agentCursor.dragFromNx = next.dragFromNx;
-          agentCursor.dragFromNy = next.dragFromNy;
-          agentCursor.dragTraceUntil = now + 520;
-        } else {
-          agentCursor.dragFromNx = null;
-          agentCursor.dragFromNy = null;
-          agentCursor.dragTraceUntil = 0;
-        }
-        if (next.pulse) {
-          agentCursor.pressedUntil = now + 220;
-          pushClickRingNormalized(next.nx, next.ny, next.risk ? "risk" : "agent");
-        } else {
-          lastCursor = { x: next.nx, y: next.ny };
-        }
-      }
-
-      const dx = agentCursor.targetNx - agentCursor.nx;
-      const dy = agentCursor.targetNy - agentCursor.ny;
-      const dist = Math.hypot(dx, dy);
-      if (dist <= 0.0005) {
-        agentCursor.nx = agentCursor.targetNx;
-        agentCursor.ny = agentCursor.targetNy;
+      const age = now - pointAtCallout.bornAt;
+      if (age >= pointAtCallout.ttlMs) {
+        pointAtCallout = null;
       } else {
-        const step = 1 - Math.exp(-dt * 0.022);
-        agentCursor.nx += dx * step;
-        agentCursor.ny += dy * step;
-      }
+        const fadeIn = Math.min(1, age / 140);
+        const fadeOut = Math.min(1, (pointAtCallout.ttlMs - age) / 340);
+        const alpha = Math.max(0, Math.min(fadeIn, fadeOut));
+        const cx = pointAtCallout.nx * cssW;
+        const cy = pointAtCallout.ny * cssH;
 
-      const opacity = agentOpacity;
-      const fillHex = agentCursor.risk ? "#dc2626" : "#111111";
-      const cx = agentCursor.nx * cssWidth;
-      const cy = agentCursor.ny * cssHeight;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 15, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
 
-      if (agentCursor.dragFromNx !== null && agentCursor.dragFromNy !== null) {
-        const remainingTrace = agentCursor.dragTraceUntil - now;
-        if (remainingTrace > 0 || dist > 0.001) {
-          const sx = agentCursor.dragFromNx * cssWidth;
-          const sy = agentCursor.dragFromNy * cssHeight;
-          const traceFactor = dist > 0.001 ? 1 : Math.min(Math.max(remainingTrace / 220, 0), 1);
-          const traceAlpha = 0.52 * traceFactor * opacity;
+        if (pointAtCallout.label) {
+          ctx.font = `500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+          const text = truncateText(pointAtCallout.label, 52);
+          const tw = ctx.measureText(text).width;
+          const bw = Math.ceil(tw + 20);
+          const bh = 26;
+          const bx = Math.min(Math.max(8, cx - bw / 2), Math.max(8, cssW - bw - 8));
+          const by = cy - 24 - bh >= 8 ? cy - 24 - bh : Math.min(cssH - bh - 8, cy + 24);
 
-          ctx.save();
-          ctx.beginPath();
-          ctx.setLineDash([4, 3]);
-          ctx.moveTo(sx, sy);
-          ctx.lineTo(cx, cy);
-          ctx.strokeStyle = agentCursor.risk
-            ? `rgba(220, 38, 38, ${traceAlpha.toFixed(3)})`
-            : `rgba(17, 17, 17, ${traceAlpha.toFixed(3)})`;
-          ctx.lineWidth = 1.5;
+          traceRoundedRect(ctx, bx, by, bw, bh, 7);
+          ctx.fillStyle = "rgba(18, 19, 23, 0.94)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+          ctx.lineWidth = 1;
           ctx.stroke();
 
-          ctx.setLineDash([]);
-          ctx.beginPath();
-          ctx.arc(sx, sy, 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = agentCursor.risk
-            ? `rgba(220, 38, 38, ${(traceAlpha * 1.25).toFixed(3)})`
-            : `rgba(17, 17, 17, ${(traceAlpha * 1.25).toFixed(3)})`;
-          ctx.fill();
-          ctx.restore();
-        } else {
-          agentCursor.dragFromNx = null;
-          agentCursor.dragFromNy = null;
+          ctx.fillStyle = "#f3f4f6";
+          ctx.textBaseline = "middle";
+          ctx.fillText(text, bx + 10, by + bh / 2);
         }
+        ctx.restore();
       }
-
-      ctx.save();
-      ctx.globalAlpha = opacity;
-      ctx.translate(cx, cy);
-      if (now < agentCursor.pressedUntil) {
-        ctx.scale(0.92, 0.92);
-      }
-
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(1.5, 17.5);
-      ctx.lineTo(6.8, 12.6);
-      ctx.lineTo(14.8, 11.4);
-      ctx.closePath();
-
-      ctx.shadowColor = "rgba(0, 0, 0, 0.22)";
-      ctx.shadowBlur = 3;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
-      ctx.fillStyle = fillHex;
-      ctx.fill();
-
-      ctx.shadowColor = "transparent";
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      ctx.lineWidth = 1.75;
-      ctx.strokeStyle = "#ffffff";
-      ctx.stroke();
-
-      const pillW = 22;
-      const pillH = 14;
-      const pillX = cx + 11 + pillW > cssWidth - 2 ? -pillW - 4 : 11;
-      const pillY = cy + 13 + pillH > cssHeight - 2 ? -pillH - 4 : 13;
-
-      traceRoundedRect(ctx, pillX, pillY, pillW, pillH, 4);
-      ctx.shadowColor = "rgba(0, 0, 0, 0.18)";
-      ctx.shadowBlur = 2;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
-      ctx.fillStyle = fillHex;
-      ctx.fill();
-
-      ctx.shadowColor = "transparent";
-      ctx.lineWidth = 1;
-      ctx.strokeStyle = "#ffffff";
-      ctx.stroke();
-
-      ctx.fillStyle = "#ffffff";
-      ctx.font = '600 9px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("AI", pillX + pillW / 2, pillY + pillH / 2 + 0.5);
-
-      ctx.restore();
     }
 
-    if (showPortalCursor) {
-      const px = portalCursor.nx * cssWidth;
-      const py = portalCursor.ny * cssHeight;
+    if (dragActive && viewportPress) {
       ctx.save();
-      ctx.translate(px, py);
-      if (portalCursor.pressed) {
-        ctx.scale(0.92, 0.92);
-      }
-      drawHumanChevron(ctx);
+      ctx.beginPath();
+      ctx.moveTo(viewportPress.startNx * cssW, viewportPress.startNy * cssH);
+      ctx.lineTo(viewportPress.currNx * cssW, viewportPress.currNy * cssH);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.45)";
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 4]);
+      ctx.stroke();
       ctx.restore();
     }
 
@@ -3663,200 +1975,430 @@ function setupCanvasOverlay(): void {
   window.requestAnimationFrame(render);
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement
-  ) {
-    return true;
-  }
-  return target.isContentEditable;
-}
-
-function setupControls(): void {
-  el.modeSilentBtn.addEventListener("click", () => {
-    void switchLiveMode("silent");
-  });
-
-  el.modeVoiceBtn.addEventListener("click", () => {
-    void switchLiveMode("voice");
-  });
-
-  el.micBtn.addEventListener("click", () => {
-    void toggleMicStream();
-  });
-
-  el.windowShelfBtn.addEventListener("click", () => {
-    setWindowShelfOpen(Boolean(el.windowShelf.hidden));
-  });
-
-  el.windowRefreshBtn.addEventListener("click", () => {
-    void refreshWindows();
-  });
-
-  el.windowShelfCloseBtn.addEventListener("click", () => {
-    setWindowShelfOpen(false);
-  });
-
-  el.modelSelect.addEventListener("change", async () => {
-    const selectedID = el.modelSelect.value;
-    const selectedLabel = el.modelSelect.selectedOptions[0]?.textContent || selectedID;
-    const snapSeq = eventSeq;
-    try {
-      const res = await rpc("SetModel", selectedID);
-      await syncStatusOrRefresh(res, snapSeq);
-      showToast(`Model switched to ${selectedLabel}`);
-    } catch (err) {
-      showError(`Failed to switch model: ${formatError(err)}`);
+async function drainInputQueue(): Promise<void> {
+  if (inputQueueRunning) return;
+  inputQueueRunning = true;
+  try {
+    while (inputQueue.length > 0) {
+      const next = inputQueue.shift()!;
+      if (!canInjectDirectInput()) continue;
+      if (next.kind === "scroll" && !next.dy && !next.dx) continue;
       try {
-        await fetchStatusSnapshot();
+        await rpc("InjectInput", next);
       } catch {
       }
     }
+  } finally {
+    inputQueueRunning = false;
+  }
+}
+
+function enqueueInjectInput(ev: HumanInputEvent): void {
+  if (!canInjectDirectInput() || !window.mygo) return;
+
+  if (ev.kind === "mouse_move") {
+    if (inputQueue.some((i) => i.kind !== "mouse_move")) return;
+    const last = inputQueue[inputQueue.length - 1];
+    if (last && last.kind === "mouse_move") {
+      inputQueue[inputQueue.length - 1] = ev;
+    } else {
+      inputQueue.push(ev);
+    }
+  } else if (ev.kind === "scroll") {
+    const last = inputQueue[inputQueue.length - 1];
+    if (last && last.kind === "scroll") {
+      last.dy = (last.dy || 0) + (ev.dy || 0);
+      last.dx = (last.dx || 0) + (ev.dx || 0);
+      last.x = ev.x;
+      last.y = ev.y;
+    } else {
+      inputQueue.push(ev);
+    }
+  } else if (ev.kind === "text") {
+    const last = inputQueue[inputQueue.length - 1];
+    if (last && last.kind === "text") {
+      last.text = (last.text || "") + (ev.text || "");
+    } else {
+      inputQueue.push(ev);
+    }
+  } else {
+    for (let i = inputQueue.length - 1; i >= 0; i--) {
+      if (inputQueue[i].kind === "mouse_move") inputQueue.splice(i, 1);
+    }
+    inputQueue.push(ev);
+  }
+
+  void drainInputQueue();
+}
+
+function resolveComboBaseKey(e: KeyboardEvent): string | null {
+  if (e.code === "Space") return "Space";
+  if (SPECIAL_KEY_MAP[e.key]) return SPECIAL_KEY_MAP[e.key];
+  if (e.key === " ") return "Space";
+  if (/^F([1-9]|1[0-2])$/.test(e.key)) return e.key;
+  if (e.metaKey || e.ctrlKey || e.altKey) {
+    if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3).toLowerCase();
+    if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+    if (CODE_PUNCTUATION_MAP[e.code]) return CODE_PUNCTUATION_MAP[e.code];
+  }
+  if (e.key.length === 1) return e.key.toLowerCase();
+  return null;
+}
+
+function setupViewportInput(): void {
+  const cancelPendingHover = (): void => {
+    if (pendingMoveTimer !== undefined) {
+      window.clearTimeout(pendingMoveTimer);
+      pendingMoveTimer = undefined;
+    }
+    pendingMovePos = null;
+  };
+
+  const flushPendingMove = (): void => {
+    pendingMoveTimer = undefined;
+    if (!canInjectDirectInput() || viewportPress !== null || !pendingMovePos) {
+      pendingMovePos = null;
+      return;
+    }
+    const pos = pendingMovePos;
+    pendingMovePos = null;
+    lastMoveSentAt = performance.now();
+    enqueueInjectInput({ kind: "mouse_move", x: pos.x, y: pos.y });
+  };
+
+  const flushPendingWheel = (): void => {
+    pendingWheelTimer = undefined;
+    if (!canInjectDirectInput() || !pendingWheelPos) {
+      pendingWheelDy = 0;
+      pendingWheelDx = 0;
+      pendingWheelPos = null;
+      return;
+    }
+    const dy = Math.round(pendingWheelDy);
+    const dx = Math.round(pendingWheelDx);
+    const pos = pendingWheelPos;
+    pendingWheelDy = 0;
+    pendingWheelDx = 0;
+    pendingWheelPos = null;
+    if (dy === 0 && dx === 0) return;
+    lastWheelSentAt = performance.now();
+    enqueueInjectInput({ kind: "scroll", x: pos.x, y: pos.y, dy, dx });
+  };
+
+  el.viewportFrame.addEventListener("contextmenu", (e) => {
+    if (canInjectDirectInput()) {
+      e.preventDefault();
+    }
   });
 
-  el.stopTaskBtn.addEventListener("click", async () => {
-    if (el.stopTaskBtn.disabled) return;
-    el.stopTaskBtn.disabled = true;
-    flushAudioPlayback();
-    const lockedHighRisk = highRisk.active && !highRisk.submitted;
-    if (lockedHighRisk) {
-      lockHighRiskSubmission();
+  el.viewportFrame.addEventListener("pointerdown", (e) => {
+    if (micNeedsGesture && inputMode === "voice" && !micActive) {
+      void startMicStream(false);
     }
-    const snapSeq = eventSeq;
-    try {
-      const res = await rpc("StopTask");
-      clearPortalState();
-      resetInputInjectionState();
-      agentWaypoints.length = 0;
-      pointAtCallout = null;
-      if (highRisk.active) {
-        clearHighRisk();
+    if (!canInjectDirectInput()) return;
+    if ((e.target as HTMLElement | null)?.closest("#permission-card")) return;
+    if (e.button !== 0 && e.button !== 1 && e.button !== 2) return;
+
+    e.preventDefault();
+    el.viewportFrame.focus({ preventScroll: true });
+    cancelPendingHover();
+
+    const startDisplay = mapPointerToDisplay(e.clientX, e.clientY);
+    const { nx: startNx, ny: startNy } = mapPointerToNormalized(e.clientX, e.clientY);
+    const button: "left" | "right" | "middle" =
+      e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+
+    const now = performance.now();
+    if (
+      button === lastDownButton &&
+      now - lastDownAt <= 400 &&
+      Math.hypot(e.clientX - lastDownX, e.clientY - lastDownY) <= 6
+    ) {
+      clickStreak = Math.min(clickStreak + 1, 3);
+    } else {
+      clickStreak = 1;
+    }
+    lastDownAt = now;
+    lastDownX = e.clientX;
+    lastDownY = e.clientY;
+    lastDownButton = button;
+
+    viewportPress = {
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      startDisplay,
+      startNx,
+      startNy,
+      currNx: startNx,
+      currNy: startNy,
+      button,
+      clickCount: Math.max(e.detail || 0, clickStreak),
+      moved: false,
+    };
+  });
+
+  el.viewportFrame.addEventListener("pointermove", (e) => {
+    if (!canInjectDirectInput()) return;
+
+    if (viewportPress !== null) {
+      if (viewportPress.pointerId !== e.pointerId) return;
+      const { nx, ny } = mapPointerToNormalized(e.clientX, e.clientY);
+      viewportPress.currNx = nx;
+      viewportPress.currNy = ny;
+      if (
+        !viewportPress.moved &&
+        Math.hypot(e.clientX - viewportPress.startClientX, e.clientY - viewportPress.startClientY) >
+          DRAG_THRESHOLD_PX
+      ) {
+        viewportPress.moved = true;
       }
-      await syncStatusOrRefresh(res, snapSeq);
-      showToast("Task stopped");
-    } catch (err) {
-      if (lockedHighRisk && highRisk.active) {
-        highRisk.submitted = false;
-        el.highRiskApprove.disabled = false;
-        el.highRiskReject.disabled = false;
-      }
-      showError(`Failed to stop task: ${formatError(err)}`);
-    } finally {
-      el.stopTaskBtn.disabled = false;
+      return;
+    }
+
+    const pos = mapPointerToDisplay(e.clientX, e.clientY);
+    const now = performance.now();
+    const elapsed = now - lastMoveSentAt;
+    if (elapsed >= MOVE_THROTTLE_MS) {
+      cancelPendingHover();
+      lastMoveSentAt = now;
+      enqueueInjectInput({ kind: "mouse_move", x: pos.x, y: pos.y });
+      return;
+    }
+    pendingMovePos = pos;
+    if (pendingMoveTimer === undefined) {
+      pendingMoveTimer = window.setTimeout(flushPendingMove, MOVE_THROTTLE_MS - elapsed);
     }
   });
 
-  el.takeoverBtn.addEventListener("click", async () => {
-    if (el.takeoverBtn.disabled) return;
-    el.takeoverBtn.disabled = true;
-    const hadActiveTask = hasActiveTask;
-    const lockedHighRisk = highRisk.active && !highRisk.submitted;
-    if (lockedHighRisk) {
-      lockHighRiskSubmission();
+  const finishPress = (e: PointerEvent): void => {
+    if (!viewportPress || viewportPress.pointerId !== e.pointerId) return;
+    const press = viewportPress;
+    viewportPress = null;
+    cancelPendingHover();
+    if (!canInjectDirectInput()) return;
+
+    const endDisplay = mapPointerToDisplay(e.clientX, e.clientY);
+    if (!press.moved) {
+      pushClickRing(press.startDisplay.x, press.startDisplay.y, false);
+      enqueueInjectInput({
+        kind: "click",
+        x: press.startDisplay.x,
+        y: press.startDisplay.y,
+        button: press.button,
+        click_count: press.clickCount,
+      });
+    } else {
+      pushClickRing(endDisplay.x, endDisplay.y, false);
+      enqueueInjectInput({
+        kind: "drag",
+        x: press.startDisplay.x,
+        y: press.startDisplay.y,
+        x2: endDisplay.x,
+        y2: endDisplay.y,
+        button: press.button,
+      });
     }
-    const snapSeq = eventSeq;
+  };
+
+  el.viewportFrame.addEventListener("pointerup", finishPress);
+  el.viewportFrame.addEventListener("pointercancel", () => {
+    viewportPress = null;
+  });
+  el.viewportFrame.addEventListener("pointerleave", () => {
+    if (viewportPress === null) cancelPendingHover();
+  });
+
+  el.viewportFrame.addEventListener(
+    "wheel",
+    (e) => {
+      if (!canInjectDirectInput()) return;
+      if ((e.target as HTMLElement | null)?.closest("#permission-card")) return;
+      e.preventDefault();
+
+      let rawDy = e.deltaY;
+      let rawDx = e.deltaX;
+      if (e.deltaMode === 1) {
+        rawDy *= 20;
+        rawDx *= 20;
+      } else if (e.deltaMode === 2) {
+        rawDy *= 400;
+        rawDx *= 400;
+      }
+
+      pendingWheelDy += rawDy;
+      pendingWheelDx += rawDx;
+      pendingWheelPos = mapPointerToDisplay(e.clientX, e.clientY);
+
+      const now = performance.now();
+      const elapsed = now - lastWheelSentAt;
+      if (elapsed >= WHEEL_THROTTLE_MS) {
+        if (pendingWheelTimer !== undefined) {
+          window.clearTimeout(pendingWheelTimer);
+          pendingWheelTimer = undefined;
+        }
+        flushPendingWheel();
+      } else if (pendingWheelTimer === undefined) {
+        pendingWheelTimer = window.setTimeout(flushPendingWheel, WHEEL_THROTTLE_MS - elapsed);
+      }
+    },
+    { passive: false }
+  );
+
+  el.viewportFrame.addEventListener("keydown", (e) => {
+    if (!canInjectDirectInput() || e.isComposing) return;
+    if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.code === "Space" || e.key === " ")) {
+      return;
+    }
+    if (MODIFIER_ONLY_KEYS.has(e.key)) return;
+
+    e.preventDefault();
+    const hasCmdOrCtrl = e.metaKey || e.ctrlKey || e.altKey;
+    if (!hasCmdOrCtrl && e.key.length === 1) {
+      enqueueInjectInput({ kind: "text", text: e.key });
+      return;
+    }
+
+    const base = resolveComboBaseKey(e);
+    if (!base) return;
+    const mods: string[] = [];
+    if (e.metaKey) mods.push("Cmd");
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    mods.push(base);
+    enqueueInjectInput({ kind: "key_down", key: mods.join("+") });
+  });
+}
+
+function setupControls(): void {
+  el.inputModeBtn.addEventListener("click", () => {
+    void setInputMode(inputMode === "voice" ? "text" : "voice");
+  });
+
+  el.voiceStrip.addEventListener("click", () => {
+    void toggleMicStream();
+  });
+
+  el.aiSpeechBtn.addEventListener("click", () => {
+    void toggleAiSpeechReply();
+  });
+
+  el.stopBtn.addEventListener("click", async () => {
+    el.stopBtn.disabled = true;
     try {
-      const res = await rpc("ToggleHumanControl");
-      await syncStatusOrRefresh(res, snapSeq);
-      if (humanControl) {
-        el.viewportFrame.focus({ preventScroll: true });
-        showToast("Human control active");
-      } else {
-        showToast(hadActiveTask || hasActiveTask ? "AI resumed" : "Human control ended");
-      }
+      flushAudioPlayback();
+      const snap = await rpc<StatusSnapshot>("StopTask");
+      applyStatusSnapshot(snap);
     } catch (err) {
-      if (lockedHighRisk && highRisk.active) {
-        highRisk.submitted = false;
-        el.highRiskApprove.disabled = false;
-        el.highRiskReject.disabled = false;
-      }
-      showError(`Failed to toggle control: ${formatError(err)}`);
+      showError(`Stop failed: ${formatError(err)}`);
     } finally {
-      el.takeoverBtn.disabled = false;
+      el.stopBtn.disabled = false;
     }
   });
 
   el.transcriptToggleBtn.addEventListener("click", () => {
     transcriptCollapsed = !transcriptCollapsed;
-    el.transcriptPanel.classList.toggle("transcript-panel--collapsed", transcriptCollapsed);
-    el.transcriptToggleBtn.setAttribute("aria-pressed", String(!transcriptCollapsed));
-    exitPortalOnLayoutChange();
+    renderCommandBar();
+    renderTranscript(!transcriptCollapsed);
   });
 
   el.transcriptClearBtn.addEventListener("click", () => {
-    currentTurnNumber = 0;
-    currentTurnItemsEl = null;
-    activeVoiceBubble = null;
-    lastRenderedNoteKey = "";
-    lastRenderedActionKey = "";
-    pendingUserMessages.length = 0;
-    pointAtCallout = null;
-    agentCursor.visible = false;
-    agentCursor.risk = false;
-    agentCursor.dragFromNx = null;
-    agentCursor.dragFromNy = null;
-    agentCursor.dragTraceUntil = 0;
-    agentWaypoints.length = 0;
-    lastScheduledCursor = { nx: -1, ny: -1, at: 0, action: "" };
-    el.transcriptList.innerHTML = '<div class="transcript-empty">No activity yet</div>';
+    transcriptEntries = [];
+    transcriptCollapsed = false;
+    renderCommandBar();
+    renderTranscript(false);
     if (!hasActiveTask && window.mygo) {
       void rpc("ClearSession").catch(() => {});
     }
   });
 
-  el.errorBannerClose.addEventListener("click", () => {
+  el.textInput.addEventListener("input", () => {
+    el.textSendBtn.hidden = el.textInput.value.trim().length === 0;
+  });
+
+  el.textInput.addEventListener("compositionstart", () => {
+    commandComposing = true;
+  });
+  el.textInput.addEventListener("compositionend", () => {
+    commandComposing = false;
+    commandCompositionEndedAt = performance.now();
+  });
+  el.textInput.addEventListener("blur", () => {
+    commandComposing = false;
+  });
+  el.textInput.addEventListener("keydown", (e) => {
+    if (
+      e.key === "Enter" &&
+      (e.isComposing ||
+        e.keyCode === 229 ||
+        commandComposing ||
+        performance.now() - commandCompositionEndedAt < 80)
+    ) {
+      e.preventDefault();
+    }
+  });
+
+  el.textForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = el.textInput.value.trim();
+    if (!text) return;
+    ensurePlaybackContext();
+    el.textInput.value = "";
+    el.textSendBtn.hidden = true;
+    pendingUserMessages.push(text);
+    pushMessageEntry("You", text);
+    try {
+      await rpc("SubmitOrSteer", text);
+    } catch (err) {
+      const idx = pendingUserMessages.lastIndexOf(text);
+      if (idx !== -1) pendingUserMessages.splice(idx, 1);
+      if (el.textInput.value === "") {
+        el.textInput.value = text;
+        el.textSendBtn.hidden = false;
+      }
+      showError(`Send failed: ${formatError(err)}`);
+    }
+  });
+
+  el.errorCloseBtn.addEventListener("click", () => {
     showError("");
   });
 
-  el.vddBannerClose.addEventListener("click", () => {
-    vddBannerDismissed = true;
-    renderVirtualDisplayGuidance();
+  el.vddCloseBtn.addEventListener("click", () => {
+    saveVddDismissed();
+    renderPermissionsAndVdd();
   });
 
   el.vddInstallBtn.addEventListener("click", async () => {
     if (el.vddInstallBtn.disabled) return;
     el.vddInstallBtn.disabled = true;
     el.vddInstallBtn.dataset.busy = "1";
-    const prevLabel = el.vddInstallBtn.textContent;
     el.vddInstallBtn.textContent = "Installing…";
-    const snapSeq = eventSeq;
     try {
-      const res = await rpc("InstallVirtualDisplay");
+      const snap = await rpc<StatusSnapshot>("InstallVirtualDisplay");
       showError("");
-      const snap = await syncStatusOrRefresh(res, snapSeq);
+      applyStatusSnapshot(snap);
       if (snap.display?.virtual || snap.vdd?.active) {
         showToast("Virtual display enabled");
-        await refreshWindows();
       } else {
-        showToast("Driver installed. Click Re-check or restart HachimiLive if display is not yet active.", true);
+        showToast("Driver installed. Restart HachimiLive if virtual display is not yet active.", true);
       }
     } catch (err) {
-      const msg = formatError(err);
-      showError(msg);
-      showToast(msg, true);
+      showError(formatError(err));
     } finally {
       delete el.vddInstallBtn.dataset.busy;
-      if (!vddState?.installing) {
-        el.vddInstallBtn.textContent = prevLabel;
-        el.vddInstallBtn.disabled = false;
-      }
+      renderPermissionsAndVdd();
     }
   });
 
   el.permScreenBtn.addEventListener("click", async () => {
     el.permScreenBtn.disabled = true;
-    const snapSeq = eventSeq;
     try {
-      const res = await rpc("OpenPermissionSettings", "screen");
-      await syncStatusOrRefresh(res, snapSeq);
-      showToast("Opened Screen Recording settings");
+      const snap = await rpc<StatusSnapshot>("OpenPermissionSettings", "screen");
+      applyStatusSnapshot(snap);
     } catch (err) {
-      const msg = formatError(err);
-      showError(msg);
-      showToast(msg, true);
+      showError(formatError(err));
     } finally {
       el.permScreenBtn.disabled = false;
     }
@@ -3864,15 +2406,11 @@ function setupControls(): void {
 
   el.permAxBtn.addEventListener("click", async () => {
     el.permAxBtn.disabled = true;
-    const snapSeq = eventSeq;
     try {
-      const res = await rpc("OpenPermissionSettings", "accessibility");
-      await syncStatusOrRefresh(res, snapSeq);
-      showToast("Opened Accessibility settings");
+      const snap = await rpc<StatusSnapshot>("OpenPermissionSettings", "accessibility");
+      applyStatusSnapshot(snap);
     } catch (err) {
-      const msg = formatError(err);
-      showError(msg);
-      showToast(msg, true);
+      showError(formatError(err));
     } finally {
       el.permAxBtn.disabled = false;
     }
@@ -3880,36 +2418,17 @@ function setupControls(): void {
 
   el.permRetryBtn.addEventListener("click", async () => {
     el.permRetryBtn.disabled = true;
-    const origText = el.permRetryBtn.textContent;
+    const prev = el.permRetryBtn.textContent;
     el.permRetryBtn.textContent = "Checking…";
-    const snapSeq = eventSeq;
     try {
-      const res = await rpc("RetryDisplayInit");
-      const snap = await syncStatusOrRefresh(res, snapSeq);
-      if (!snap.error) {
-        showError("");
-      }
-      if (screenGranted && !streamLive) {
-        startStreamLoop(true);
-      }
-      if (screenGranted && axTrusted) {
-        showToast("Permissions granted");
-        const virtualCount = await refreshWindows();
-        if (virtualCount === 0) {
-          setWindowShelfOpen(true, true);
-        }
-      } else if (screenGranted) {
-        showToast("Accessibility permission still required");
-        void refreshWindows();
-      } else {
-        showToast("Permissions not detected yet. Restart HachimiLive after enabling.", true);
-      }
+      const snap = await rpc<StatusSnapshot>("RetryDisplayInit");
+      applyStatusSnapshot(snap);
+      if (!snap.error) showError("");
+      if (screenGranted && !streamLive) startStreamLoop(true);
     } catch (err) {
-      const msg = formatError(err);
-      showError(msg);
-      showToast(msg, true);
+      showError(formatError(err));
     } finally {
-      el.permRetryBtn.textContent = origText;
+      el.permRetryBtn.textContent = prev;
       el.permRetryBtn.disabled = false;
     }
   });
@@ -3920,7 +2439,6 @@ function setupControls(): void {
     try {
       await rpc("ApproveHighRisk");
       clearHighRisk();
-      showToast("Action approved");
     } catch (err) {
       clearHighRisk();
       showError(`Approve failed: ${formatError(err)}`);
@@ -3933,58 +2451,9 @@ function setupControls(): void {
     try {
       await rpc("RejectHighRisk");
       clearHighRisk();
-      showToast("Action cancelled");
     } catch (err) {
       clearHighRisk();
       showError(`Cancel failed: ${formatError(err)}`);
-    }
-  });
-
-  el.commandInput.addEventListener("compositionstart", () => {
-    commandComposing = true;
-  });
-
-  el.commandInput.addEventListener("compositionend", () => {
-    commandComposing = false;
-    commandCompositionEndedAt = performance.now();
-  });
-
-  el.commandInput.addEventListener("blur", () => {
-    commandComposing = false;
-  });
-
-  el.commandInput.addEventListener("keydown", (e) => {
-    if (
-      e.key === "Enter" &&
-      (e.isComposing ||
-        e.keyCode === 229 ||
-        commandComposing ||
-        performance.now() - commandCompositionEndedAt < 80)
-    ) {
-      e.preventDefault();
-    }
-  });
-
-  el.commandForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const text = el.commandInput.value.trim();
-    if (!text) return;
-    ensurePlaybackContext();
-    el.commandInput.value = "";
-    pendingUserMessages.push(text);
-    appendUserTranscript(text, hasActiveTask);
-    try {
-      await rpc("SubmitOrSteer", text);
-      clearPortalState();
-    } catch (err) {
-      const idx = pendingUserMessages.lastIndexOf(text);
-      if (idx !== -1) {
-        pendingUserMessages.splice(idx, 1);
-      }
-      if (el.commandInput.value === "") {
-        el.commandInput.value = text;
-      }
-      showError(`Send failed: ${formatError(err)}`);
     }
   });
 
@@ -3999,49 +2468,37 @@ function setupControls(): void {
       (e.code === "Space" || e.key === " ") &&
       !e.repeat
     ) {
-      if (humanControl && document.activeElement === el.viewportFrame) {
-        return;
-      }
-      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) {
-        return;
-      }
+      if (document.activeElement === el.textInput) return;
       e.preventDefault();
       void toggleMicStream();
       return;
     }
 
-    if (e.key !== "Escape") return;
-
-    if (humanControl && document.activeElement === el.viewportFrame) {
-      return;
-    }
-
-    if (highRisk.active) {
-      e.preventDefault();
-      if (highRisk.submitted) return;
-      lockHighRiskSubmission();
-      try {
-        await rpc("RejectHighRisk");
-        clearHighRisk();
-        showToast("Action cancelled");
-      } catch (err) {
-        clearHighRisk();
-        showError(`Cancel failed: ${formatError(err)}`);
+    if (e.key === "Escape") {
+      if (highRisk.active && !highRisk.submitted) {
+        e.preventDefault();
+        lockHighRiskSubmission();
+        try {
+          await rpc("RejectHighRisk");
+          clearHighRisk();
+        } catch (err) {
+          clearHighRisk();
+          showError(`Cancel failed: ${formatError(err)}`);
+        }
+        return;
       }
-      return;
-    }
-
-    if (!el.windowShelf.hidden) {
-      e.preventDefault();
-      setWindowShelfOpen(false);
+      if (!transcriptCollapsed && transcriptEntries.length > 0 && document.activeElement !== el.textInput) {
+        e.preventDefault();
+        transcriptCollapsed = true;
+        renderCommandBar();
+        renderTranscript(false);
+      }
     }
   });
 }
 
 async function boot(): Promise<void> {
-  el.viewportFrame.style.setProperty("--human-cursor", buildHumanCursorCSS());
-  renderLiveMode();
-  renderLiveTelemetry();
+  renderCommandBar();
   setupStream();
   setupCanvasOverlay();
   setupViewportInput();
@@ -4052,22 +2509,13 @@ async function boot(): Promise<void> {
     try {
       await fetchStatusSnapshot();
     } catch (err) {
-      showError(`Failed to load status: ${formatError(err)}`);
+      showError(`Status error: ${formatError(err)}`);
     }
-    const virtualCount = await refreshWindows();
-    if (!initialShelfAutoChecked) {
-      initialShelfAutoChecked = true;
-      if (screenGranted && axTrusted && virtualCount === 0) {
-        setWindowShelfOpen(true, true);
-      }
-    }
-  } else {
-    el.statusDot.className = "status-dot status-dot--warn";
-    el.statusText.textContent = "Preview";
   }
+
+  void startMicStream(true);
 }
 
 void boot();
 
 export {};
-

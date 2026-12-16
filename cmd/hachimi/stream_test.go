@@ -333,7 +333,7 @@ func TestPreviewHubFrameLongPollAndTimeout(t *testing.T) {
 	}
 }
 
-func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
+func TestHachimiServiceRPCStatusModeVoiceAndDirectInput(t *testing.T) {
 	cfg := core.DefaultLiveConfig()
 	cfg.APIKey = "test-key"
 
@@ -347,9 +347,6 @@ func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
 			Virtual:              true,
 			AXTrusted:            true,
 			ScreenCaptureGranted: true,
-		},
-		windows: []driver.WindowInfo{
-			{WindowID: 42, AppName: "Browser", Title: "Docs", OnVirtualDisplay: true},
 		},
 	}
 
@@ -367,8 +364,8 @@ func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
 	if snap.LiveMode != core.LiveModeSilent {
 		t.Fatalf("expected initial live_mode=silent, got %q", snap.LiveMode)
 	}
-	if snap.SelectedModel != core.DefaultLiveModel {
-		t.Fatalf("expected initial selected_model=%q, got %q", core.DefaultLiveModel, snap.SelectedModel)
+	if snap.Model != core.DefaultLiveModel {
+		t.Fatalf("expected fixed model=%q, got %q", core.DefaultLiveModel, snap.Model)
 	}
 
 	modeSnap, err := svc.SetLiveMode("voice")
@@ -380,6 +377,16 @@ func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
 	}
 	if _, err := svc.SetLiveMode("telepathy"); err == nil {
 		t.Fatalf("expected error for unsupported live mode")
+	}
+
+	if err := svc.InjectInput(driver.HumanInputEvent{Kind: "click", X: 300, Y: 200, Button: "left", ClickCount: 1}); err != nil {
+		t.Fatalf("InjectInput while idle error: %v", err)
+	}
+	drv.mu.Lock()
+	idleInputs := len(drv.inputs)
+	drv.mu.Unlock()
+	if idleInputs != 1 {
+		t.Fatalf("expected 1 direct input pass-through while idle, got %d", idleInputs)
 	}
 
 	if err := svc.StartVoiceStream(); err != nil {
@@ -410,6 +417,9 @@ func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
 	if connParams.Mode != core.LiveModeVoice {
 		t.Fatalf("expected session connected in voice mode, got %q", connParams.Mode)
 	}
+	if connParams.Model != core.DefaultLiveModel {
+		t.Fatalf("expected session model=%q, got %q", core.DefaultLiveModel, connParams.Model)
+	}
 
 	sess.mu.Lock()
 	gotChunks := len(sess.audioChunks)
@@ -427,34 +437,6 @@ func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
 		t.Fatalf("expected 1 audioStreamEnd, got %d", gotEnds)
 	}
 
-	modelSnap, err := svc.SetModel("gemini-3.8-live")
-	if err != nil {
-		t.Fatalf("SetModel(gemini-3.8-live) error: %v", err)
-	}
-	if modelSnap.SelectedModel != "models/gemini-3.8-live" {
-		t.Fatalf("expected selected_model=models/gemini-3.8-live, got %q", modelSnap.SelectedModel)
-	}
-	if _, err := svc.SetModel("models/nonexistent-live"); err == nil {
-		t.Fatalf("expected error for unsupported model")
-	}
-
-	wins, err := svc.ListWindows()
-	if err != nil || len(wins) != 1 || wins[0].WindowID != 42 {
-		t.Fatalf("ListWindows unexpected result: wins=%+v err=%v", wins, err)
-	}
-
-	humanSnap, err := svc.ToggleHumanControl()
-	if err != nil || !humanSnap.HumanControl || humanSnap.ControlState != string(core.StateHumanActive) {
-		t.Fatalf("ToggleHumanControl enter unexpected: snap=%+v err=%v", humanSnap, err)
-	}
-	if err := svc.InjectInput(driver.HumanInputEvent{Kind: "click", X: 300, Y: 200, Button: "left", ClickCount: 1}); err != nil {
-		t.Fatalf("InjectInput error: %v", err)
-	}
-	resumedSnap, err := svc.ToggleHumanControl()
-	if err != nil || resumedSnap.HumanControl {
-		t.Fatalf("ToggleHumanControl exit unexpected: snap=%+v err=%v", resumedSnap, err)
-	}
-
 	var openedLink string
 	svc.openSettingsFn = func(link string) error {
 		openedLink = link
@@ -464,15 +446,21 @@ func TestHachimiServiceRPCStatusModeVoiceAndModelSwitching(t *testing.T) {
 		t.Fatalf("OpenPermissionSettings(screen) unexpected: link=%q err=%v", openedLink, err)
 	}
 
-	if err := svc.MoveWindow(42, true); err != nil {
-		t.Fatalf("MoveWindow error: %v", err)
-	}
-
 	if err := svc.SubmitOrSteer("Open the docs window"); err != nil {
 		t.Fatalf("SubmitOrSteer error: %v", err)
 	}
 	if !svc.GetStatus().HasActiveTask {
 		t.Fatalf("expected HasActiveTask=true after SubmitOrSteer")
+	}
+
+	if err := svc.InjectInput(driver.HumanInputEvent{Kind: "click", X: 500, Y: 400, Button: "left", ClickCount: 1}); err != nil {
+		t.Fatalf("InjectInput during active task error: %v", err)
+	}
+	drv.mu.Lock()
+	duringActiveInputs := len(drv.inputs)
+	drv.mu.Unlock()
+	if duringActiveInputs != 1 {
+		t.Fatalf("expected passive/stray input suppressed while task active, got %d inputs", duringActiveInputs)
 	}
 
 	if err := svc.ApproveHighRisk(); err != nil {
