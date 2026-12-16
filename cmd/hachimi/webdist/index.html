@@ -80,6 +80,7 @@
           <span id="active-text" class="active-text"></span>
           <span id="active-meta" class="active-meta" hidden></span>
           <span id="active-chevron" class="active-chevron" hidden>▸</span>
+          <button id="active-resume-btn" class="active-resume-btn" type="button" hidden>Resume AI</button>
           <button id="active-dismiss-btn" class="active-dismiss-btn" type="button" aria-label="Dismiss" hidden>×</button>
         </div>
         <div id="active-details" class="active-details" hidden></div>
@@ -127,6 +128,19 @@
             </svg>
           </button>
         </form>
+
+        <button
+          id="takeover-btn"
+          class="icon-circle-btn"
+          type="button"
+          aria-pressed="false"
+          title="Take control (Alt+C)"
+          aria-label="Toggle human takeover"
+        >
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M3.5 2.2v10.2l2.6-2.4 1.8 3.6 1.5-.7-1.8-3.6h3.4L3.5 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+          </svg>
+        </button>
 
         <button
           id="ai-speech-btn"

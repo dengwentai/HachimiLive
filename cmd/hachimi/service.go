@@ -46,6 +46,7 @@ type VddSnapshot struct {
 type StatusSnapshot struct {
 	State                string             `json:"state"`
 	Platform             string             `json:"platform"`
+	HumanControl         bool               `json:"human_control"`
 	DriverReady          bool               `json:"driver_ready"`
 	Display              DisplaySnapshot    `json:"display"`
 	Permissions          PermissionSnapshot `json:"permissions"`
@@ -72,6 +73,7 @@ type HachimiService struct {
 	hasAPIKey       bool
 	driverReady     bool
 	displayReady    bool
+	humanControl    bool
 	vddInstalled    bool
 	vddInstalling   bool
 	vddLastErr      string
@@ -160,6 +162,9 @@ func (s *HachimiService) observeEvent(ev core.OrchestratorEvent) {
 	if ev.LiveMode == core.LiveModeSilent || ev.LiveMode == core.LiveModeVoice {
 		s.liveMode = ev.LiveMode
 	}
+	if ev.State != "" {
+		s.humanControl = ev.State == core.StateHumanActive
+	}
 	s.mu.Unlock()
 }
 
@@ -207,6 +212,7 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	liveMode := s.liveMode
 	frameEpoch := s.frameEpoch
 	driverReady := s.driverReady
+	humanControl := s.humanControl
 	vddInstalled := s.vddInstalled
 	vddInstalling := s.vddInstalling
 	vddLastErr := s.vddLastErr
@@ -220,6 +226,7 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	}
 
 	state := string(core.StateIdle)
+	orchHuman := false
 	hasActiveTask := false
 	activeTask := ""
 	liveConnected := false
@@ -227,6 +234,7 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	if orch != nil {
 		if st := orch.State(); st != "" {
 			state = string(st)
+			orchHuman = st == core.StateHumanActive
 		}
 		hasActiveTask = orch.HasActiveTask()
 		activeTask = orch.ActiveTaskSummary()
@@ -234,6 +242,11 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 		if lm := orch.LiveMode(); lm == core.LiveModeVoice || lm == core.LiveModeSilent {
 			liveMode = lm
 		}
+	}
+
+	human := humanControl || orchHuman
+	if orch == nil && human {
+		state = string(core.StateHumanActive)
 	}
 
 	var combinedErr string
@@ -258,6 +271,7 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 	return StatusSnapshot{
 		State:                state,
 		Platform:             runtime.GOOS,
+		HumanControl:         human,
 		DriverReady:          driverReady,
 		Display:              display,
 		Permissions:          PermissionSnapshot{ScreenCaptureGranted: display.ScreenCaptureGranted, AXTrusted: display.AXTrusted},
@@ -420,10 +434,14 @@ func (s *HachimiService) SubmitOrSteer(text string) error {
 	if trimmed == "" {
 		return errors.New("instruction cannot be empty")
 	}
-	orch := s.orchestrator()
+	s.mu.Lock()
+	orch := s.orch
 	if orch == nil {
+		s.mu.Unlock()
 		return errors.New("orchestrator not initialized")
 	}
+	s.humanControl = false
+	s.mu.Unlock()
 	_, err := orch.SubmitOrSteer(trimmed)
 	return err
 }
@@ -486,7 +504,10 @@ func (s *HachimiService) SetLiveMode(mode string) (StatusSnapshot, error) {
 }
 
 func (s *HachimiService) StopTask() (StatusSnapshot, error) {
-	orch := s.orchestrator()
+	s.mu.Lock()
+	orch := s.orch
+	s.humanControl = false
+	s.mu.Unlock()
 	if orch != nil {
 		orch.StopTask()
 	}
@@ -494,9 +515,33 @@ func (s *HachimiService) StopTask() (StatusSnapshot, error) {
 }
 
 func (s *HachimiService) ClearSession() (StatusSnapshot, error) {
-	orch := s.orchestrator()
-	if orch != nil && !orch.HasActiveTask() {
+	s.mu.Lock()
+	orch := s.orch
+	if orch != nil && orch.HasActiveTask() {
+		s.mu.Unlock()
+		return s.GetStatus(), nil
+	}
+	s.humanControl = false
+	s.mu.Unlock()
+	if orch != nil {
 		orch.ClearSession()
+	}
+	return s.GetStatus(), nil
+}
+
+func (s *HachimiService) ToggleHumanControl() (StatusSnapshot, error) {
+	s.mu.Lock()
+	orch := s.orch
+	currentlyHuman := s.humanControl || (orch != nil && orch.State() == core.StateHumanActive)
+	s.humanControl = !currentlyHuman
+	s.mu.Unlock()
+
+	if orch != nil {
+		if currentlyHuman {
+			orch.ResumeFromHuman()
+		} else {
+			orch.TakeHumanControl()
+		}
 	}
 	return s.GetStatus(), nil
 }
@@ -524,6 +569,7 @@ func (s *HachimiService) InjectInput(ev driver.HumanInputEvent) error {
 		return nil
 	}
 	s.mu.RLock()
+	human := s.humanControl
 	orch := s.orch
 	drv := s.driver
 	s.mu.RUnlock()
@@ -531,9 +577,9 @@ func (s *HachimiService) InjectInput(ev driver.HumanInputEvent) error {
 	if drv == nil {
 		return errors.New("display driver not initialized")
 	}
-	if orch != nil {
+	if !human && orch != nil {
 		st := orch.State()
-		if st == core.StateActing || st == core.StateThinking || st == core.StateAwaitingApproval || orch.HasActiveTask() {
+		if st != core.StateHumanActive && (st == core.StateActing || st == core.StateThinking || st == core.StateAwaitingApproval || orch.HasActiveTask()) {
 			return nil
 		}
 	}

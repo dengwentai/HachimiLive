@@ -463,6 +463,24 @@ func TestHachimiServiceRPCStatusModeVoiceAndDirectInput(t *testing.T) {
 		t.Fatalf("expected passive/stray input suppressed while task active, got %d inputs", duringActiveInputs)
 	}
 
+	humanSnap, err := svc.ToggleHumanControl()
+	if err != nil || !humanSnap.HumanControl || humanSnap.State != string(core.StateHumanActive) {
+		t.Fatalf("ToggleHumanControl enter unexpected: snap=%+v err=%v", humanSnap, err)
+	}
+	if err := svc.InjectInput(driver.HumanInputEvent{Kind: "click", X: 520, Y: 410, Button: "left", ClickCount: 1}); err != nil {
+		t.Fatalf("InjectInput during human takeover error: %v", err)
+	}
+	drv.mu.Lock()
+	duringTakeoverInputs := len(drv.inputs)
+	drv.mu.Unlock()
+	if duringTakeoverInputs != 2 {
+		t.Fatalf("expected direct input enabled during human takeover, got %d inputs", duringTakeoverInputs)
+	}
+	resumedSnap, err := svc.ToggleHumanControl()
+	if err != nil || resumedSnap.HumanControl || !resumedSnap.HasActiveTask {
+		t.Fatalf("ToggleHumanControl resume unexpected: snap=%+v err=%v", resumedSnap, err)
+	}
+
 	if err := svc.ApproveHighRisk(); err != nil {
 		t.Fatalf("ApproveHighRisk error: %v", err)
 	}
