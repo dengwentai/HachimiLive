@@ -473,6 +473,15 @@ pub struct PreviewFrameEvent {
     pub seq: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchFrameEvent {
+    pub seq: u64,
+    pub width: i32,
+    pub height: i32,
+    pub status: String,
+    pub diff_ratio: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

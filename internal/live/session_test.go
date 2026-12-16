@@ -170,9 +170,12 @@ func TestSetupHandshakeGemini4LiveAndExtendedThinking(t *testing.T) {
 	if gen1["mediaResolution"] != "MEDIA_RESOLUTION_HIGH" {
 		t.Fatalf("expected MEDIA_RESOLUTION_HIGH, got %v", gen1["mediaResolution"])
 	}
-	think1 := gen1["thinkingConfig"].(map[string]any)
-	if think1["thinkingLevel"] != "MINIMAL" {
-		t.Fatalf("expected MINIMAL thinkingLevel, got %v", think1["thinkingLevel"])
+	if _, hasThink := gen1["thinkingConfig"]; hasThink {
+		t.Fatalf("expected thinkingConfig omitted for gemini-4-live native thinking, got %v", gen1["thinkingConfig"])
+	}
+	rtCfg1 := s1["realtimeInputConfig"].(map[string]any)["automaticActivityDetection"].(map[string]any)
+	if rtCfg1["startOfSpeechSensitivity"] != "START_SENSITIVITY_LOW" || rtCfg1["prefixPaddingMs"] != float64(200) || rtCfg1["silenceDurationMs"] != float64(600) {
+		t.Fatalf("unexpected automaticActivityDetection: %v", rtCfg1)
 	}
 	speech1 := gen1["speechConfig"].(map[string]any)["voiceConfig"].(map[string]any)["prebuiltVoiceConfig"].(map[string]any)
 	if speech1["voiceName"] != "Puck" {
@@ -210,8 +213,8 @@ func TestSetupHandshakeGemini4LiveAndExtendedThinking(t *testing.T) {
 		if decl["name"] != wt {
 			t.Fatalf("tool[%d]: want %q, got %v", i, wt, decl["name"])
 		}
-		if decl["behavior"] != "BLOCKING" {
-			t.Fatalf("tool %s: want BLOCKING, got %v", wt, decl["behavior"])
+		if decl["behavior"] != "NON_BLOCKING" {
+			t.Fatalf("tool %s: want NON_BLOCKING, got %v", wt, decl["behavior"])
 		}
 		params := decl["parameters"].(map[string]any)
 		order := params["propertyOrdering"].([]any)
@@ -220,6 +223,11 @@ func TestSetupHandshakeGemini4LiveAndExtendedThinking(t *testing.T) {
 		}
 		if _, hasLedger := params["properties"].(map[string]any)["ledger"]; hasLedger {
 			t.Fatalf("tool %s: legacy ledger field must not exist in stream-native schema", wt)
+		}
+		if wt == "click" {
+			if _, hasTarget := params["properties"].(map[string]any)["target"]; !hasTarget {
+				t.Fatalf("click tool must expose optional semantic target property")
+			}
 		}
 		if wt == "point_at" {
 			xProp := params["properties"].(map[string]any)["x"].(map[string]any)
@@ -530,7 +538,7 @@ func TestCausalInitialTurnRealtimeStreamsAndInboundEvents(t *testing.T) {
 
 func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 	cropJPEG := []byte{0xFF, 0xD8, 0xFF, 0xC0, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9}
-	gotToolRespCh := make(chan map[string]any, 1)
+	gotMsgsCh := make(chan []map[string]any, 1)
 
 	srv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
 		defer ws.Close()
@@ -564,10 +572,15 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 			},
 		})
 
-		var tr map[string]any
-		if err := websocket.JSON.Receive(ws, &tr); err == nil {
-			gotToolRespCh <- tr
+		var msgs []map[string]any
+		for i := 0; i < 2; i++ {
+			var m map[string]any
+			if err := websocket.JSON.Receive(ws, &m); err != nil {
+				break
+			}
+			msgs = append(msgs, m)
 		}
+		gotMsgsCh <- msgs
 	}))
 	defer srv.Close()
 
@@ -601,7 +614,7 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 		{
 			ID:       "tc-zoom-1",
 			Name:     "zoom",
-			Response: map[string]any{"status": "ZOOM_CROP"},
+			Response: map[string]any{"status": "ZOOM_CROP", "frame_status": "ZOOM_CROP"},
 			JPEGs:    [][]byte{cropJPEG},
 		},
 		{
@@ -614,8 +627,12 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 		t.Fatalf("SendToolResponses: %v", err)
 	}
 
-	rawTR := <-gotToolRespCh
-	frs := rawTR["toolResponse"].(map[string]any)["functionResponses"].([]any)
+	msgs := <-gotMsgsCh
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 wire messages (SILENT toolResponse + high-res clientContent), got %d", len(msgs))
+	}
+
+	frs := msgs[0]["toolResponse"].(map[string]any)["functionResponses"].([]any)
 	if len(frs) != 2 {
 		t.Fatalf("expected 2 functionResponses, got %d", len(frs))
 	}
@@ -624,25 +641,29 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 	if fr0["id"] != "tc-zoom-1" || fr0["name"] != "zoom" {
 		t.Fatalf("unexpected fr0 header: %v", fr0)
 	}
-	if _, hasSched := fr0["response"].(map[string]any)["scheduling"]; hasSched {
-		t.Fatal("BLOCKING tool response must not inject scheduling=INTERRUPT")
+	if fr0["response"].(map[string]any)["scheduling"] != "SILENT" {
+		t.Fatalf("expected scheduling=SILENT before high-res clientContent turn, got %v", fr0["response"])
 	}
-	parts0 := fr0["parts"].([]any)
-	if len(parts0) != 1 {
-		t.Fatalf("expected 1 inlineData part on fr0, got %d", len(parts0))
+	if _, hasParts := fr0["parts"]; hasParts {
+		t.Fatalf("NON_BLOCKING toolResponse must not attach low-res parts, got %v", fr0["parts"])
 	}
-	inline0 := parts0[0].(map[string]any)["inlineData"].(map[string]any)
+
+	cc := msgs[1]["clientContent"].(map[string]any)
+	if cc["turnComplete"] != true {
+		t.Fatalf("expected turnComplete=true on follow-up clientContent, got %v", cc)
+	}
+	turns := cc["turns"].([]any)
+	parts := turns[0].(map[string]any)["parts"].([]any)
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts (inlineData + trigger text), got %d", len(parts))
+	}
+	inline0 := parts[0].(map[string]any)["inlineData"].(map[string]any)
 	if inline0["mimeType"] != "image/jpeg" {
-		t.Fatalf("expected image/jpeg in tool response part, got %v", inline0["mimeType"])
+		t.Fatalf("expected image/jpeg in clientContent part, got %v", inline0["mimeType"])
 	}
 	decodedCrop, _ := base64.StdEncoding.DecodeString(inline0["data"].(string))
 	if !bytes.Equal(decodedCrop, cropJPEG) {
-		t.Fatalf("multimodal JPEG part mismatch: got %x, want %x", decodedCrop, cropJPEG)
-	}
-
-	fr1 := frs[1].(map[string]any)
-	if _, hasParts := fr1["parts"]; hasParts {
-		t.Fatalf("expected parts omitted when JPEG is empty, got %v", fr1["parts"])
+		t.Fatalf("high-res clientContent JPEG mismatch: got %x, want %x", decodedCrop, cropJPEG)
 	}
 }
 

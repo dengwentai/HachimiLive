@@ -24,7 +24,7 @@ use wire::{
     ExecuteChunkParams, GetElementAtParams, InitDisplayParams, InitDisplayResult,
     InjectInputParams, LaunchAppParams, LaunchAppResult, ListWindowsParams, ListWindowsResult,
     MoveWindowParams, OkResult, PermissionStatusResult, PreviewFrameEvent,
-    RequestPermissionParams, WireHeader,
+    RequestPermissionParams, WatchFrameEvent, WireHeader,
 };
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -51,12 +51,29 @@ impl SidecarServer {
             user_placed_on_virtual: AtomicBool::new(false),
         });
 
-        let weak = Arc::downgrade(&server);
+        let weak_preview = Arc::downgrade(&server);
         frame_stream.set_preview_callback(Arc::new(move |jpeg, width, height, seq| {
-            if let Some(srv) = weak.upgrade() {
+            if let Some(srv) = weak_preview.upgrade() {
                 srv.emit_event(
                     "preview_frame",
                     &PreviewFrameEvent { width, height, seq },
+                    &[jpeg],
+                );
+            }
+        }));
+
+        let weak_watch = Arc::downgrade(&server);
+        frame_stream.set_watch_callback(Arc::new(move |jpeg, width, height, seq, diff_ratio| {
+            if let Some(srv) = weak_watch.upgrade() {
+                srv.emit_event(
+                    "watch_event",
+                    &WatchFrameEvent {
+                        seq,
+                        width,
+                        height,
+                        status: FrameStatus::Static.as_str().to_string(),
+                        diff_ratio,
+                    },
                     &[jpeg],
                 );
             }

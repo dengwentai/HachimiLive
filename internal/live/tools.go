@@ -48,6 +48,13 @@ func thinkSchema() *Schema {
 	}
 }
 
+func targetSchema() *Schema {
+	return &Schema{
+		Type:        "STRING",
+		Description: "Optional short visible label of the UI control you intend to target (e.g. 'Send', 'Address and search bar', 'Reload'). Omit for unlabelled canvas or game areas.",
+	}
+}
+
 func CUATools(behavior string) []Tool {
 	return []Tool{
 		{
@@ -82,6 +89,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 								},
 								"x":                   coordSchema("Normalized X coordinate in [0, 1000]."),
 								"y":                   coordSchema("Normalized Y coordinate in [0, 1000]."),
+								"target":              targetSchema(),
 								"x2":                  coordSchema("Normalized drag end X coordinate in [0, 1000]."),
 								"y2":                  coordSchema("Normalized drag end Y coordinate in [0, 1000]."),
 								"dy":                  {Type: "INTEGER", Description: "Vertical scroll delta (dy > 0 scrolls down, dy < 0 scrolls up)."},
@@ -92,7 +100,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 								"key":                 {Type: "STRING", Description: "Key or shortcut combo for press_key (Return, Escape, Tab, Ctrl+a, Up, Down, Left, Right, etc.)."},
 								"confirm_destructive": {Type: "BOOLEAN", Description: "Set true ONLY when user explicitly requested a destructive/irreversible action."},
 							},
-							PropertyOrdering: []string{"kind", "x", "y", "x2", "y2", "dy", "dx", "text", "select_all", "press_enter", "key", "confirm_destructive"},
+							PropertyOrdering: []string{"kind", "x", "y", "target", "x2", "y2", "dy", "dx", "text", "select_all", "press_enter", "key", "confirm_destructive"},
 							Required:         []string{"kind"},
 						},
 					},
@@ -119,7 +127,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 		},
 		{
 			Name:        "click",
-			Description: "Left-click at normalized [0, 1000] screen coordinates.",
+			Description: "Left-click at normalized [0, 1000] screen coordinates. Include target with the visible label of a named button/link/input so accessibility can verify and snap to center.",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
@@ -127,9 +135,10 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 					"think":               thinkSchema(),
 					"x":                   coordSchema("Normalized X coordinate in [0, 1000]."),
 					"y":                   coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"target":              targetSchema(),
 					"confirm_destructive": {Type: "BOOLEAN", Description: "Set true ONLY when user explicitly requested a destructive/irreversible action."},
 				},
-				PropertyOrdering: []string{"think", "x", "y", "confirm_destructive"},
+				PropertyOrdering: []string{"think", "x", "y", "target", "confirm_destructive"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -140,11 +149,12 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think": thinkSchema(),
-					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"think":  thinkSchema(),
+					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"target": targetSchema(),
 				},
-				PropertyOrdering: []string{"think", "x", "y"},
+				PropertyOrdering: []string{"think", "x", "y", "target"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -155,11 +165,12 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think": thinkSchema(),
-					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"think":  thinkSchema(),
+					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"target": targetSchema(),
 				},
-				PropertyOrdering: []string{"think", "x", "y"},
+				PropertyOrdering: []string{"think", "x", "y", "target"},
 				Required:         []string{"x", "y"},
 			},
 		},
@@ -170,11 +181,12 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 			Parameters: &Schema{
 				Type: "OBJECT",
 				Properties: map[string]*Schema{
-					"think": thinkSchema(),
-					"x":     coordSchema("Normalized X coordinate in [0, 1000]."),
-					"y":     coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"think":  thinkSchema(),
+					"x":      coordSchema("Normalized X coordinate in [0, 1000]."),
+					"y":      coordSchema("Normalized Y coordinate in [0, 1000]."),
+					"target": targetSchema(),
 				},
-				PropertyOrdering: []string{"think", "x", "y"},
+				PropertyOrdering: []string{"think", "x", "y", "target"},
 				Required:         []string{"x", "y"},
 			},
 		},

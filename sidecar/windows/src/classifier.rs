@@ -396,6 +396,14 @@ pub fn classify<T: Clone>(
         }
     }
 
+    if final_diff < ACTIVE_THRESHOLD {
+        return Classification {
+            status: FrameStatus::NoChange,
+            diff_ratio: final_diff,
+            selected: vec![latest.clone()],
+        };
+    }
+
     Classification {
         status: FrameStatus::Static,
         diff_ratio: final_diff,
@@ -431,6 +439,25 @@ mod tests {
         }
         let res = classify(&base, &window);
         assert_eq!(res.status, FrameStatus::NoChange);
+        assert_eq!(res.selected.len(), 1);
+    }
+
+    #[test]
+    fn focus_flicker_reverting_to_baseline_classifies_as_no_change() {
+        let base = solid_frame(1, 1000, 200);
+        let mut flicker = solid_frame(2, 1030, 200);
+        for i in 0..6 {
+            flicker.grid[i] = 100;
+        }
+        let window = vec![
+            flicker,
+            solid_frame(3, 1060, 200),
+            solid_frame(4, 1090, 200),
+            solid_frame(5, 1120, 200),
+        ];
+        let res = classify(&base, &window);
+        assert_eq!(res.status, FrameStatus::NoChange);
+        assert_eq!(res.diff_ratio, 0.0);
         assert_eq!(res.selected.len(), 1);
     }
 

@@ -25,11 +25,22 @@ type wireSetup struct {
 	GenerationConfig         *wireGenerationConfig         `json:"generationConfig,omitempty"`
 	SystemInstruction        *wireContent                  `json:"systemInstruction,omitempty"`
 	Tools                    []Tool                        `json:"tools,omitempty"`
+	RealtimeInputConfig      *wireRealtimeInputConfig      `json:"realtimeInputConfig,omitempty"`
 	SessionResumption        *wireSessionResumptionConfig  `json:"sessionResumption,omitempty"`
 	ContextWindowCompression *wireContextWindowCompression `json:"contextWindowCompression,omitempty"`
 	InputAudioTranscription  *wireEmptyObject              `json:"inputAudioTranscription,omitempty"`
 	OutputAudioTranscription *wireEmptyObject              `json:"outputAudioTranscription,omitempty"`
 	Proactivity              *wireProactivityConfig        `json:"proactivity,omitempty"`
+}
+
+type wireRealtimeInputConfig struct {
+	AutomaticActivityDetection *wireAutomaticActivityDetection `json:"automaticActivityDetection,omitempty"`
+}
+
+type wireAutomaticActivityDetection struct {
+	StartOfSpeechSensitivity string `json:"startOfSpeechSensitivity,omitempty"`
+	PrefixPaddingMs          int    `json:"prefixPaddingMs,omitempty"`
+	SilenceDurationMs        int    `json:"silenceDurationMs,omitempty"`
 }
 
 type wireGenerationConfig struct {
@@ -65,7 +76,12 @@ type wireSessionResumptionConfig struct {
 }
 
 type wireContextWindowCompression struct {
-	SlidingWindow wireEmptyObject `json:"slidingWindow"`
+	TriggerTokens string                        `json:"triggerTokens,omitempty"`
+	SlidingWindow *wireContextCompressionWindow `json:"slidingWindow,omitempty"`
+}
+
+type wireContextCompressionWindow struct {
+	TargetTokens string `json:"targetTokens,omitempty"`
 }
 
 type wireClientContent struct {
@@ -174,7 +190,8 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 	isRobotics := strings.Contains(lowerModel, "robotics-er")
 	isTranscribe := strings.Contains(lowerModel, "transcribe")
 	isTextOnly := isRobotics || isTranscribe
-	nonBlocking := !isTextOnly && strings.Contains(lowerModel, "extended-thinking")
+	isExtendedThinking := !isTextOnly && strings.Contains(lowerModel, "extended-thinking")
+	nonBlocking := !isTextOnly
 
 	setup := &wireSetup{
 		Model: canonicalModel,
@@ -193,7 +210,10 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 		if !isTranscribe {
 			genCfg.MediaResolution = "MEDIA_RESOLUTION_HIGH"
 			setup.Tools = CUATools(ToolBehaviorBlocking)
-			setup.ContextWindowCompression = &wireContextWindowCompression{}
+			setup.ContextWindowCompression = &wireContextWindowCompression{
+		TriggerTokens: "32000",
+		SlidingWindow: &wireContextCompressionWindow{TargetTokens: "16000"},
+	}
 		}
 		setup.GenerationConfig = genCfg
 		setup.InputAudioTranscription = &wireEmptyObject{}
@@ -203,17 +223,14 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 		return wireClientMessage{Setup: setup}, false
 	}
 
-	thinkingLevel := "MINIMAL"
-	toolBehavior := ToolBehaviorBlocking
-	if nonBlocking {
-		thinkingLevel = "LOW"
-		toolBehavior = ToolBehaviorNonBlocking
-	}
+	toolBehavior := ToolBehaviorNonBlocking
 
 	genCfg := &wireGenerationConfig{
 		ResponseModalities: []string{"AUDIO"},
 		MediaResolution:    "MEDIA_RESOLUTION_HIGH",
-		ThinkingConfig:     &wireThinkingConfig{ThinkingLevel: thinkingLevel},
+	}
+	if isExtendedThinking {
+		genCfg.ThinkingConfig = &wireThinkingConfig{ThinkingLevel: "LOW"}
 	}
 	if voice := strings.TrimSpace(params.VoiceName); voice != "" {
 		genCfg.SpeechConfig = &wireSpeechConfig{
@@ -223,6 +240,13 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 		}
 	}
 	setup.GenerationConfig = genCfg
+	setup.RealtimeInputConfig = &wireRealtimeInputConfig{
+		AutomaticActivityDetection: &wireAutomaticActivityDetection{
+			StartOfSpeechSensitivity: "START_SENSITIVITY_LOW",
+			PrefixPaddingMs:          200,
+			SilenceDurationMs:        600,
+		},
+	}
 
 	if strings.Contains(strings.ToLower(wsURL), "v1alpha") {
 		setup.Proactivity = &wireProactivityConfig{
@@ -233,7 +257,10 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 
 	setup.InputAudioTranscription = &wireEmptyObject{}
 	setup.OutputAudioTranscription = &wireEmptyObject{}
-	setup.ContextWindowCompression = &wireContextWindowCompression{}
+	setup.ContextWindowCompression = &wireContextWindowCompression{
+		TriggerTokens: "32000",
+		SlidingWindow: &wireContextCompressionWindow{TargetTokens: "16000"},
+	}
 	setup.SessionResumption = &wireSessionResumptionConfig{Handle: resumptionHandle}
 	setup.Tools = CUATools(toolBehavior)
 
@@ -267,7 +294,86 @@ func buildInitialTurnMessage(jpeg []byte, text string) wireClientMessage {
 	}
 }
 
+func buildScreenUpdateTurnMessage(jpegs [][]byte, text string) wireClientMessage {
+	parts := make([]wirePart, 0, len(jpegs)+1)
+	for _, jpg := range jpegs {
+		if len(jpg) == 0 {
+			continue
+		}
+		parts = append(parts, wirePart{
+			InlineData: &wireBlob{
+				MimeType: "image/jpeg",
+				Data:     base64.StdEncoding.EncodeToString(jpg),
+			},
+		})
+	}
+	if text != "" || len(parts) == 0 {
+		t := text
+		parts = append(parts, wirePart{Text: &t})
+	}
+	return wireClientMessage{
+		ClientContent: &wireClientContent{
+			Turns: []wireContent{
+				{
+					Role:  "user",
+					Parts: parts,
+				},
+			},
+			TurnComplete: true,
+		},
+	}
+}
+
+func collectResponseJPEGs(responses []core.LiveToolResponse) [][]byte {
+	var out [][]byte
+	for _, r := range responses {
+		for _, jpg := range r.JPEGs {
+			if len(jpg) > 0 {
+				out = append(out, jpg)
+			}
+		}
+	}
+	return out
+}
+
+func formatScreenUpdateTrigger(responses []core.LiveToolResponse) string {
+	for _, r := range responses {
+		if r.Response == nil {
+			continue
+		}
+		var hints []string
+		if fs, ok := r.Response["frame_status"].(string); ok && fs != "" {
+			hints = append(hints, "frame_status="+fs)
+		}
+		if snapped, ok := r.Response["snapped_to"].(string); ok && snapped != "" {
+			hints = append(hints, "snapped_to="+snapped)
+		}
+		if notClicked, ok := r.Response["not_clicked"].(bool); ok && notClicked {
+			if under, ok2 := r.Response["under_cursor"].(string); ok2 && under != "" {
+				hints = append(hints, fmt.Sprintf("not_clicked(under_cursor=%q)", under))
+			} else {
+				hints = append(hints, "not_clicked")
+			}
+		}
+		if dead, ok := r.Response["dead_click"].(bool); ok && dead {
+			hints = append(hints, "dead_click_refused")
+		}
+		if reason, ok := r.Response["aborted_reason"].(string); ok && reason != "" {
+			hints = append(hints, "aborted="+reason)
+		}
+		if errMsg, ok := r.Response["error"].(string); ok && errMsg != "" {
+			hints = append(hints, "error="+errMsg)
+		}
+		if len(hints) > 0 {
+			return fmt.Sprintf("Updated screen after %s (%s). Inspect this frame and decide the next action.", r.Name, strings.Join(hints, ", "))
+		}
+		return fmt.Sprintf("Updated screen after %s. Inspect this frame and decide the next action.", r.Name)
+	}
+	return "Updated screen frame. Inspect and continue."
+}
+
 func buildToolResponseMessage(responses []core.LiveToolResponse, nonBlocking bool) wireClientMessage {
+	hasFollowUpFrames := nonBlocking && len(collectResponseJPEGs(responses)) > 0
 	out := make([]wireFunctionResponse, 0, len(responses))
 	for _, r := range responses {
 		respMap := make(map[string]any, len(r.Response)+1)
@@ -276,7 +382,15 @@ func buildToolResponseMessage(responses []core.LiveToolResponse, nonBlocking boo
 		}
 		if nonBlocking {
 			if _, exists := respMap["scheduling"]; !exists {
-				respMap["scheduling"] = "INTERRUPT"
+				isSilent := hasFollowUpFrames ||
+					r.Name == "done" ||
+					r.Name == "ask_user" ||
+					r.Response["skipped"] != nil
+				if isSilent {
+					respMap["scheduling"] = "SILENT"
+				} else {
+					respMap["scheduling"] = "INTERRUPT"
+				}
 			}
 		}
 		item := wireFunctionResponse{
@@ -284,16 +398,18 @@ func buildToolResponseMessage(responses []core.LiveToolResponse, nonBlocking boo
 			Name:     r.Name,
 			Response: respMap,
 		}
-		for _, jpg := range r.JPEGs {
-			if len(jpg) == 0 {
-				continue
+		if !nonBlocking {
+			for _, jpg := range r.JPEGs {
+				if len(jpg) == 0 {
+					continue
+				}
+				item.Parts = append(item.Parts, wireFunctionResponsePart{
+					InlineData: &wireBlob{
+						MimeType: "image/jpeg",
+						Data:     base64.StdEncoding.EncodeToString(jpg),
+					},
+				})
 			}
-			item.Parts = append(item.Parts, wireFunctionResponsePart{
-				InlineData: &wireBlob{
-					MimeType: "image/jpeg",
-					Data:     base64.StdEncoding.EncodeToString(jpg),
-				},
-			})
 		}
 		out = append(out, item)
 	}

@@ -513,7 +513,15 @@ func (s *session) SendToolResponses(ctx context.Context, responses []core.LiveTo
 	if len(responses) == 0 {
 		return nil
 	}
-	return s.sendJSON(ctx, buildToolResponseMessage(responses, s.nonBlockingTools))
+	if err := s.sendJSON(ctx, buildToolResponseMessage(responses, s.nonBlockingTools)); err != nil {
+		return err
+	}
+	if s.nonBlockingTools {
+		if jpegs := collectResponseJPEGs(responses); len(jpegs) > 0 {
+			return s.sendJSON(ctx, buildScreenUpdateTurnMessage(jpegs, formatScreenUpdateTrigger(responses)))
+		}
+	}
+	return nil
 }
 
 func (s *session) Events() <-chan core.LiveServerEvent {

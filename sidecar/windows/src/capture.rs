@@ -1,5 +1,6 @@
 use crate::classifier::{
-    downsample_bgra, FrameRing, RingFrame, GRID_CELLS, RING_MAX_AGE_MS, RING_MAX_CAPACITY,
+    diff_ratio, downsample_bgra, FrameRing, RingFrame, ACTIVE_THRESHOLD, GRID_CELLS,
+    RING_MAX_AGE_MS, RING_MAX_CAPACITY,
 };
 use crate::display::DisplayTarget;
 use crate::wire::ZoomBox;
@@ -29,6 +30,7 @@ use windows::Win32::Graphics::Gdi::{
 pub const PREVIEW_JPEG_QUALITY: u8 = 92;
 pub const AGENT_JPEG_QUALITY: u8 = 68;
 pub const PREVIEW_MIN_INTERVAL_MS: i64 = 25;
+pub const WATCH_MIN_INTERVAL_MS: i64 = 1_000;
 pub const MAX_PREVIEW_WIDTH: usize = 2560;
 pub const MAX_PREVIEW_HEIGHT: usize = 1600;
 pub const MAX_ZOOM_WIDTH: usize = 2560;
@@ -42,6 +44,7 @@ pub struct CapturedFrame {
 }
 
 pub type PreviewCallback = Arc<dyn Fn(Vec<u8>, i32, i32, u64) + Send + Sync>;
+pub type WatchCallback = Arc<dyn Fn(Vec<u8>, i32, i32, u64, f64) + Send + Sync>;
 
 pub struct FrameStream {
     ring: Arc<Mutex<FrameRing<CapturedFrame>>>,
@@ -51,6 +54,7 @@ pub struct FrameStream {
     worker: Mutex<Option<JoinHandle<()>>>,
     target: Mutex<Option<DisplayTarget>>,
     preview_cb: Mutex<Option<PreviewCallback>>,
+    watch_cb: Mutex<Option<WatchCallback>>,
 }
 
 impl FrameStream {
@@ -63,11 +67,18 @@ impl FrameStream {
             worker: Mutex::new(None),
             target: Mutex::new(None),
             preview_cb: Mutex::new(None),
+            watch_cb: Mutex::new(None),
         }
     }
 
     pub fn set_preview_callback(&self, cb: PreviewCallback) {
         if let Ok(mut guard) = self.preview_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    pub fn set_watch_callback(&self, cb: WatchCallback) {
+        if let Ok(mut guard) = self.watch_cb.lock() {
             *guard = Some(cb);
         }
     }
@@ -85,11 +96,12 @@ impl FrameStream {
         let seq = Arc::clone(&self.seq);
         let running = Arc::clone(&self.running);
         let preview_cb = self.preview_cb.lock().ok().and_then(|g| g.clone());
+        let watch_cb = self.watch_cb.lock().ok().and_then(|g| g.clone());
 
         let handle = thread::Builder::new()
             .name("hachimi.capture".to_string())
             .spawn(move || {
-                capture_loop(target, ring, latest_preview, seq, running, preview_cb);
+                capture_loop(target, ring, latest_preview, seq, running, preview_cb, watch_cb);
             })
             .expect("spawn capture thread");
 
@@ -209,6 +221,7 @@ fn capture_loop(
     seq: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     preview_cb: Option<PreviewCallback>,
+    watch_cb: Option<WatchCallback>,
 ) {
     let mut dxgi = match DxgiCapturer::new(&target) {
         Ok(cap) => {
@@ -233,17 +246,20 @@ fn capture_loop(
     let lw = target.logical_width as usize;
     let lh = target.logical_height as usize;
 
+    let mut last_preview_ms: i64 = 0;
+    let mut last_watch_ms: i64 = 0;
+    let mut last_watch_grid: Option<[u8; GRID_CELLS]> = None;
+    let mut last_dxgi_retry_ms: i64 = now_ms();
+
     if let Ok(initial) = capture_gdi(&target) {
         let preview_src = cap_preview_frame(&initial);
         if let Ok(mut guard) = latest_preview.lock() {
             *guard = Some(preview_src.clone());
         }
         let rf = push_captured(&ring, &seq, scale_if_needed(initial, lw, lh));
-        maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut 0);
+        maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut last_preview_ms);
+        maybe_emit_watch(&watch_cb, &rf, &mut last_watch_ms, &mut last_watch_grid);
     }
-
-    let mut last_preview_ms: i64 = 0;
-    let mut last_dxgi_retry_ms: i64 = now_ms();
 
     while running.load(Ordering::Relaxed) {
         if let Some(cap) = dxgi.as_mut() {
@@ -255,6 +271,7 @@ fn capture_loop(
                     }
                     let rf = push_captured(&ring, &seq, scale_if_needed(captured, lw, lh));
                     maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut last_preview_ms);
+                    maybe_emit_watch(&watch_cb, &rf, &mut last_watch_ms, &mut last_watch_grid);
                 }
                 Ok(None) => {
                     push_heartbeat_if_needed(&ring, &seq);
@@ -303,6 +320,7 @@ fn capture_loop(
                         *guard = Some(preview_src.clone());
                     }
                     maybe_emit_preview(&preview_cb, &preview_src, rf.seq, &mut last_preview_ms);
+                    maybe_emit_watch(&watch_cb, &rf, &mut last_watch_ms, &mut last_watch_grid);
                 }
             }
             thread::sleep(Duration::from_millis(33));
@@ -386,6 +404,38 @@ fn maybe_emit_preview(
     ) {
         *last_preview_ms = now;
         cb(jpeg, preview_src.width as i32, preview_src.height as i32, seq);
+    }
+}
+
+fn maybe_emit_watch(
+    cb: &Option<WatchCallback>,
+    rf: &RingFrame<CapturedFrame>,
+    last_watch_ms: &mut i64,
+    last_watch_grid: &mut Option<[u8; GRID_CELLS]>,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let now = now_ms();
+    if *last_watch_ms > 0 && now - *last_watch_ms < WATCH_MIN_INTERVAL_MS {
+        return;
+    }
+    let ratio = match last_watch_grid {
+        Some(prev) => diff_ratio(prev, &rf.grid),
+        None => 1.0,
+    };
+    if last_watch_grid.is_some() && ratio < ACTIVE_THRESHOLD {
+        return;
+    }
+    if let Ok(jpeg) = encode_bgra_jpeg(
+        &rf.payload.bgra,
+        rf.payload.width,
+        rf.payload.height,
+        AGENT_JPEG_QUALITY,
+    ) {
+        *last_watch_ms = now;
+        *last_watch_grid = Some(rf.grid);
+        cb(jpeg, rf.width, rf.height, rf.seq, ratio);
     }
 }
 

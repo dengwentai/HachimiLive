@@ -56,6 +56,7 @@ type decodedTool struct {
 	cursorX            int
 	cursorY            int
 	hasCursor          bool
+	snappedTo          string
 }
 
 type pendingApproval struct {
@@ -106,6 +107,11 @@ type Orchestrator struct {
 	lastWatchTime time.Time
 	lastWatchHash [32]byte
 	hasWatchHash  bool
+
+	lastAXHash [32]byte
+	hasAXHash  bool
+	deadClicks deadClickTracker
+	wrongClick wrongClickAllowance
 
 	thinkStart         time.Time
 	lastPromptTokens   int
@@ -218,6 +224,9 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	o.activeTask = trimmed
 	o.pending = nil
 	o.reconnectAttempts = 0
+	o.hasAXHash = false
+	o.deadClicks.Reset()
+	o.wrongClick.Clear()
 	o.state = StateThinking
 	o.thinkStart = time.Now()
 	o.turnVideoFrames = 0
@@ -260,6 +269,9 @@ func (o *Orchestrator) Steer(instruction string) error {
 	o.activeTask = trimmed
 	o.pending = nil
 	o.reconnectAttempts = 0
+	o.hasAXHash = false
+	o.deadClicks.Reset()
+	o.wrongClick.Clear()
 	o.state = StateThinking
 	o.thinkStart = time.Now()
 	steerEv := o.snapshotEventLocked("steered")
@@ -470,6 +482,9 @@ func (o *Orchestrator) StopTask() {
 	o.pending = nil
 	o.hasActiveTask = false
 	o.activeTask = ""
+	o.hasAXHash = false
+	o.deadClicks.Reset()
+	o.wrongClick.Clear()
 	o.state = StateIdle
 	ev := o.snapshotEventLocked("stopped")
 	o.mu.Unlock()
@@ -492,6 +507,9 @@ func (o *Orchestrator) ClearSession() {
 	o.hasActiveTask = false
 	o.activeTask = ""
 	o.reconnectAttempts = 0
+	o.hasAXHash = false
+	o.deadClicks.Reset()
+	o.wrongClick.Clear()
 	o.lastPromptTokens = 0
 	o.lastCachedTokens = 0
 	o.lastResponseTokens = 0
@@ -607,6 +625,9 @@ func (o *Orchestrator) ResumeFromHuman() {
 		return
 	}
 	o.frameEpoch++
+	o.hasAXHash = false
+	o.deadClicks.Reset()
+	o.wrongClick.Clear()
 	sess := o.session
 	sessGen := o.sessionGen
 	hasTask := o.hasActiveTask
@@ -1010,6 +1031,8 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 				o.hasActiveTask = true
 				o.activeTask = text
 			}
+			o.deadClicks.Reset()
+			o.wrongClick.Clear()
 			voiceUserEv := o.snapshotEventLocked("voice_user")
 			voiceUserEv.TranscriptRole = "user"
 			voiceUserEv.Message = text
@@ -1268,6 +1291,13 @@ func (o *Orchestrator) executeToolBatch(
 	}
 
 	if dec.kind == toolKindActions || dec.kind == toolKindBatch {
+		if refused := o.applySemanticAndDeadClickGuards(ctx, &dec, screenW); refused != nil {
+			frame, _ := o.captureFrame(ctx, "latest", nil)
+			jpegs := nonEmptyFrames(frame)
+			resp := o.buildResponseMap(ctx, sessGen, refused, FrameNoChange, true)
+			o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
+			return
+		}
 		if hrAct, hrReason, intercepted := o.probeHighRisk(ctx, dec.actions); intercepted {
 			o.parkForHighRiskApproval(ctx, sess, sessGen, epoch, turn, primary, extras, dec, hrAct, hrReason)
 			return
@@ -1486,6 +1516,9 @@ func (o *Orchestrator) runDriverChunkTool(
 	fields := map[string]any{
 		"ok": err == nil,
 	}
+	if dec.snappedTo != "" {
+		fields["snapped_to"] = dec.snappedTo
+	}
 	if dec.kind == toolKindBatch || res.AbortedReason != "" {
 		fields["executed_count"] = res.ExecutedCount
 	}
@@ -1496,9 +1529,140 @@ func (o *Orchestrator) runDriverChunkTool(
 		fields["error"] = err.Error()
 	}
 
-	includeAX := frame.Status != FrameNoChange
+	changed := frame.Status != FrameNoChange
+	o.recordChunkClickOutcome(dec.actions, changed)
+
+	includeAX := changed
 	resp := o.buildResponseMap(ctx, sessGen, fields, frame.Status, includeAX)
 	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
+}
+
+func (o *Orchestrator) applySemanticAndDeadClickGuards(ctx context.Context, dec *decodedTool, screenW int) map[string]any {
+	if len(dec.actions) == 0 {
+		return nil
+	}
+
+	if lastClick, ok := pureClickBatchTarget(dec.actions); ok {
+		o.mu.Lock()
+		refuseDead := o.deadClicks.ShouldRefuse(lastClick.X, lastClick.Y)
+		o.mu.Unlock()
+		if refuseDead {
+			return map[string]any{
+				"ok":         false,
+				"dead_click": true,
+				"error":      "refused: the last two clicks at this exact spot produced NO_CHANGE; inspect the newest frame and choose a different target or action",
+			}
+		}
+	}
+
+	if o.driver == nil {
+		return nil
+	}
+
+	var cachedSnap AXSnapshot
+	snapFetched := false
+	snapped := false
+
+	for i := range dec.actions {
+		act := &dec.actions[i]
+		if !isClickActionVerb(act.A) || strings.TrimSpace(act.Target) == "" {
+			continue
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, highRiskProbeTimeout)
+		under, _ := o.driver.GetElementAt(probeCtx, act.X, act.Y)
+		cancel()
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		if !snapFetched {
+			if provider, ok := o.driver.(AXSnapshotProvider); ok && provider != nil {
+				axCtx, axCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+				snap, snapErr := provider.CaptureAXSnapshot(axCtx)
+				axCancel()
+				if snapErr == nil {
+					cachedSnap = snap
+				}
+			}
+			snapFetched = true
+		}
+
+		check := DecideCheckedClick(act.X, act.Y, act.Target, under, cachedSnap, screenW)
+		switch check.Outcome {
+		case ClickCheckMoved:
+			act.X = check.SnapX
+			act.Y = check.SnapY
+			dec.snappedTo = check.SnapLabel
+			snapped = true
+			o.mu.Lock()
+			o.wrongClick.Clear()
+			o.mu.Unlock()
+
+		case ClickCheckWrong:
+			o.mu.Lock()
+			confirmedRetry := o.wrongClick.Matches(act.X, act.Y)
+			if confirmedRetry {
+				o.wrongClick.Clear()
+			} else {
+				o.wrongClick.Set(act.X, act.Y)
+			}
+			o.mu.Unlock()
+			if !confirmedRetry {
+				return map[string]any{
+					"ok":              false,
+					"not_clicked":     true,
+					"expected_target": act.Target,
+					"under_cursor":    check.UnderLabel,
+					"under_role":      check.UnderRole,
+					"error":           fmt.Sprintf("not clicked: aimed at %q (%s) instead of %q; inspect the newest frame and re-aim (or repeat the exact same click to confirm)", check.UnderLabel, check.UnderRole, act.Target),
+				}
+			}
+
+		default:
+			o.mu.Lock()
+			o.wrongClick.Clear()
+			o.mu.Unlock()
+		}
+	}
+
+	if snapped {
+		if dec.kind == toolKindBatch {
+			dec.actionLine = fmt.Sprintf("batch(%d): %s", len(dec.actions), formatActionLines(dec.actions))
+		} else {
+			dec.actionLine = formatActionLines(dec.actions)
+		}
+		dec.cursorX, dec.cursorY, dec.hasCursor = lastCursorFromActions(dec.actions)
+	}
+	return nil
+}
+
+func (o *Orchestrator) recordChunkClickOutcome(actions []Action, changed bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if changed {
+		o.deadClicks.Reset()
+		o.wrongClick.Clear()
+		return
+	}
+	if lastClick, ok := pureClickBatchTarget(actions); ok {
+		o.deadClicks.RecordOutcome(lastClick.X, lastClick.Y, false)
+	}
+}
+
+func pureClickBatchTarget(actions []Action) (Action, bool) {
+	if len(actions) == 0 {
+		return Action{}, false
+	}
+	for _, act := range actions {
+		if !isClickActionVerb(act.A) {
+			return Action{}, false
+		}
+	}
+	return actions[len(actions)-1], true
+}
+
+func isClickActionVerb(verb string) bool {
+	return verb == "click" || verb == "dbl" || verb == "rclick"
 }
 
 func (o *Orchestrator) executeApprovedPending(ctx context.Context, epoch uint64, p *pendingApproval) {
@@ -1774,7 +1938,17 @@ func (o *Orchestrator) buildResponseMap(ctx context.Context, _ uint64, base map[
 	}
 	if includeAX {
 		if axText := o.captureNormalizedAX(ctx); axText != "" {
-			out["ax_snapshot"] = axText
+			h := sha256.Sum256([]byte(axText))
+			o.mu.Lock()
+			unchanged := o.hasAXHash && o.lastAXHash == h
+			if !unchanged {
+				o.lastAXHash = h
+				o.hasAXHash = true
+			}
+			o.mu.Unlock()
+			if !unchanged {
+				out["ax_snapshot"] = axText
+			}
 		}
 	}
 	return out
@@ -2148,7 +2322,8 @@ func decodeStepActions(verb string, args map[string]any, screenW, screenH int, n
 		if boolArg(args, "confirm_destructive", "high_risk") {
 			risk = RiskHigh
 		}
-		return []Action{{A: "click", X: px, Y: py, Risk: risk, Note: note}}, nil
+		target := strings.TrimSpace(firstStringArg(args, "target", "label"))
+		return []Action{{A: "click", X: px, Y: py, Risk: risk, Note: note, Target: target}}, nil
 
 	case "double_click", "dbl", "dbl_click":
 		px, py, err := resolveNormPoint(args, screenW, screenH)
@@ -2159,7 +2334,8 @@ func decodeStepActions(verb string, args map[string]any, screenW, screenH int, n
 		if boolArg(args, "confirm_destructive", "high_risk") {
 			risk = RiskHigh
 		}
-		return []Action{{A: "dbl", X: px, Y: py, Risk: risk, Note: note}}, nil
+		target := strings.TrimSpace(firstStringArg(args, "target", "label"))
+		return []Action{{A: "dbl", X: px, Y: py, Risk: risk, Note: note, Target: target}}, nil
 
 	case "right_click", "rclick", "context_click":
 		px, py, err := resolveNormPoint(args, screenW, screenH)
@@ -2170,14 +2346,16 @@ func decodeStepActions(verb string, args map[string]any, screenW, screenH int, n
 		if boolArg(args, "confirm_destructive", "high_risk") {
 			risk = RiskHigh
 		}
-		return []Action{{A: "rclick", X: px, Y: py, Risk: risk, Note: note}}, nil
+		target := strings.TrimSpace(firstStringArg(args, "target", "label"))
+		return []Action{{A: "rclick", X: px, Y: py, Risk: risk, Note: note, Target: target}}, nil
 
 	case "hover", "move", "mouse_move":
 		px, py, err := resolveNormPoint(args, screenW, screenH)
 		if err != nil {
 			return nil, err
 		}
-		return []Action{{A: "hover", X: px, Y: py, Note: note}}, nil
+		target := strings.TrimSpace(firstStringArg(args, "target", "label"))
+		return []Action{{A: "hover", X: px, Y: py, Note: note, Target: target}}, nil
 
 	case "drag":
 		x1, ok1 := intArg(args, "x1", "from_x", "start_x", "x")

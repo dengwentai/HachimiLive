@@ -36,9 +36,10 @@ type Action struct {
 	MS   int       `json:"ms,omitempty"`
 	T    string    `json:"t,omitempty"`
 	K    string    `json:"k,omitempty"`
-	Risk RiskLevel `json:"risk,omitempty"`
-	Box  *NormBox  `json:"box,omitempty"`
-	Note string    `json:"-"`
+	Risk   RiskLevel `json:"risk,omitempty"`
+	Box    *NormBox  `json:"box,omitempty"`
+	Note   string    `json:"-"`
+	Target string    `json:"-"`
 }
 
 func (a Action) IsHighRisk() bool {

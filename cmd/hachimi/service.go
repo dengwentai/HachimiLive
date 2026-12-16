@@ -244,8 +244,10 @@ func (s *HachimiService) GetStatus() StatusSnapshot {
 		}
 	}
 
-	human := humanControl || orchHuman
-	if orch == nil && human {
+	human := humanControl
+	if orch != nil {
+		human = orchHuman
+	} else if human {
 		state = string(core.StateHumanActive)
 	}
 

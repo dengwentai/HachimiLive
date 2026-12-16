@@ -20,7 +20,7 @@ const (
 	DefaultLiveWSURL   = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
 	DefaultLiveRESTURL = "https://generativelanguage.googleapis.com/v1alpha"
 	DefaultLiveVoice   = "Puck"
-	DefaultWatchFPS    = 2.0
+	DefaultWatchFPS    = 1.0
 )
 
 type LiveConfig struct {
