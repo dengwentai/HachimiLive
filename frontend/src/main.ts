@@ -1,3 +1,10 @@
+import {
+  AgentCursorController,
+  CURSOR_FADE_OUT_MS,
+  CURSOR_IDLE_HOLD_MS,
+  normalizeCoord as normalizeCursorCoord,
+} from "./cursor";
+
 interface MyGoRuntime {
   call<T = unknown>(method: string, ...args: unknown[]): Promise<T>;
   on<T = unknown>(event: string, listener: (payload: T) => void): () => void;
@@ -99,29 +106,6 @@ interface ClickRing {
   variant: "gemini" | "human" | "risk";
 }
 
-interface CursorWaypoint {
-  nx: number;
-  ny: number;
-  pulse: boolean;
-  risk: boolean;
-  isDragMove: boolean;
-  isDragStart: boolean;
-  holdBeforeMs: number;
-}
-
-interface MotionSegment {
-  fromNx: number;
-  fromNy: number;
-  toNx: number;
-  toNy: number;
-  currentNx: number;
-  currentNy: number;
-  drag: boolean;
-  done: boolean;
-  arrivedAt: number;
-  ttlMs: number;
-}
-
 interface PointAtCallout {
   nx: number;
   ny: number;
@@ -180,10 +164,6 @@ type WorkletMessage =
 
 const HIGH_RISK_DURATION_MS = 2500;
 const RING_TTL_MS = 440;
-const MOVE_TRAIL_TTL_MS = 680;
-const DRAG_TRAIL_TTL_MS = 1450;
-const CURSOR_IDLE_HOLD_MS = 4500;
-const CURSOR_FADE_OUT_MS = 480;
 const POINT_AT_TTL_MS = 3400;
 const MOVE_THROTTLE_MS = 90;
 const WHEEL_THROTTLE_MS = 80;
@@ -412,32 +392,9 @@ let activeItem: ActiveCardState | null = null;
 const pendingUserMessages: string[] = [];
 
 const rings: ClickRing[] = [];
-const cursorQueue: CursorWaypoint[] = [];
-const motionSegments: MotionSegment[] = [];
+const agentCursor = new AgentCursorController();
 let pointAtCallout: PointAtCallout | null = null;
 let toastTimer: number | undefined;
-let lastScheduledTrajectoryKey = "";
-
-const agentCursor = {
-  visible: false,
-  hasPositioned: false,
-  nx: 0.5,
-  ny: 0.5,
-  fromNx: 0.5,
-  fromNy: 0.5,
-  toNx: 0.5,
-  toNy: 0.5,
-  inFlight: false,
-  flightStartAt: 0,
-  flightDurationMs: 220,
-  pulseOnArrive: false,
-  isDragging: false,
-  risk: false,
-  pressedAt: -1000,
-  bornAt: 0,
-  lastActiveAt: 0,
-  activeSegment: null as MotionSegment | null,
-};
 
 const highRisk: HighRiskState = {
   active: false,
@@ -1453,10 +1410,7 @@ function formatLatencyBadge(ms: number): string {
 }
 
 function normalizeCoord(x: number, y: number): { nx: number; ny: number } {
-  return {
-    nx: Math.min(Math.max(x / Math.max(logicalWidth, 1), 0), 1),
-    ny: Math.min(Math.max(y / Math.max(logicalHeight, 1), 0), 1),
-  };
+  return normalizeCursorCoord(x, y, logicalWidth, logicalHeight);
 }
 
 function mapPointerToNormalized(clientX: number, clientY: number): { nx: number; ny: number } {
@@ -1482,335 +1436,13 @@ function pushClickRing(x: number, y: number, variant: "gemini" | "human" | "risk
   pushClickRingNormalized(nx, ny, variant);
 }
 
-function pushClickRingNormalized(nx: number, ny: number, variant: "gemini" | "human" | "risk"): void {
-  rings.push({ nx, ny, bornAt: performance.now(), variant });
-}
-
-function wakeAgentCursor(now = performance.now()): void {
-  if (!agentCursor.visible) {
-    agentCursor.visible = true;
-    agentCursor.bornAt = now;
-  }
-  agentCursor.lastActiveAt = now;
-}
-
-function enqueueCursorWaypoint(wp: CursorWaypoint): void {
-  const now = performance.now();
-  wakeAgentCursor(now);
-  cursorQueue.push(wp);
-}
-
-function extractWaypointsFromActionLine(rawLine: string, defaultRisk: boolean): CursorWaypoint[] {
-  let body = rawLine.trim();
-  if (!body) return [];
-  const batchMatch = body.match(/^batch\(\d+\):\s*(.+)$/);
-  if (batchMatch) {
-    body = batchMatch[1];
-  }
-
-  const out: CursorWaypoint[] = [];
-  const segments = body
-    .split(/\s*;\s*/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  for (const seg of segments) {
-    const parts = seg.split(/\s+/);
-    const verb = parts[0];
-    switch (verb) {
-      case "click":
-      case "click!":
-      case "dbl":
-      case "rclick": {
-        if (parts.length >= 3) {
-          const x = Number.parseFloat(parts[1]);
-          const y = Number.parseFloat(parts[2]);
-          if (Number.isFinite(x) && Number.isFinite(y)) {
-            const { nx, ny } = normalizeCoord(x, y);
-            out.push({
-              nx,
-              ny,
-              pulse: true,
-              risk: defaultRisk || verb === "click!",
-              isDragMove: false,
-              isDragStart: false,
-              holdBeforeMs: 0,
-            });
-          }
-        }
-        break;
-      }
-      case "hover":
-      case "point_at": {
-        if (parts.length >= 3) {
-          const x = Number.parseFloat(parts[1]);
-          const y = Number.parseFloat(parts[2]);
-          if (Number.isFinite(x) && Number.isFinite(y)) {
-            const { nx, ny } = normalizeCoord(x, y);
-            out.push({
-              nx,
-              ny,
-              pulse: false,
-              risk: defaultRisk,
-              isDragMove: false,
-              isDragStart: false,
-              holdBeforeMs: 0,
-            });
-          }
-        }
-        break;
-      }
-      case "scroll":
-      case "hscroll": {
-        if (parts.length >= 3) {
-          const x = Number.parseFloat(parts[1]);
-          const y = Number.parseFloat(parts[2]);
-          if (Number.isFinite(x) && Number.isFinite(y)) {
-            const { nx, ny } = normalizeCoord(x, y);
-            out.push({
-              nx,
-              ny,
-              pulse: false,
-              risk: false,
-              isDragMove: false,
-              isDragStart: false,
-              holdBeforeMs: 0,
-            });
-          }
-        }
-        break;
-      }
-      case "drag": {
-        if (parts.length >= 5) {
-          const x1 = Number.parseFloat(parts[1]);
-          const y1 = Number.parseFloat(parts[2]);
-          const x2 = Number.parseFloat(parts[3]);
-          const y2 = Number.parseFloat(parts[4]);
-          if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
-            const p1 = normalizeCoord(x1, y1);
-            const p2 = normalizeCoord(x2, y2);
-            out.push({
-              nx: p1.nx,
-              ny: p1.ny,
-              pulse: false,
-              risk: defaultRisk,
-              isDragMove: false,
-              isDragStart: true,
-              holdBeforeMs: 0,
-            });
-            out.push({
-              nx: p2.nx,
-              ny: p2.ny,
-              pulse: true,
-              risk: defaultRisk,
-              isDragMove: true,
-              isDragStart: false,
-              holdBeforeMs: 65,
-            });
-          }
-        }
-        break;
-      }
-      default:
-        break;
-    }
-  }
-  return out;
-}
-
-function scheduleCursorTrajectory(ev: OrchestratorEvent, isRisk = false): void {
-  const rawLine = (ev.action_line || ev.high_risk_action || "").trim();
-  const turn = ev.turn || 0;
-  if (rawLine) {
-    const dedupKey = `${turn}:${rawLine}:${isRisk ? 1 : 0}`;
-    if (dedupKey === lastScheduledTrajectoryKey) return;
-    lastScheduledTrajectoryKey = dedupKey;
-
-    const waypoints = extractWaypointsFromActionLine(rawLine, isRisk);
-    if (waypoints.length > 0) {
-      for (const wp of waypoints) {
-        enqueueCursorWaypoint(wp);
-      }
-      return;
-    }
-    if (rawLine.startsWith("zoom ") || rawLine.startsWith("wait") || rawLine.startsWith("open ") || rawLine.startsWith("key ") || rawLine.startsWith("type ")) {
-      return;
-    }
-  }
-
-  if (ev.has_cursor && ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
-    const fallbackKey = `${turn}:pt:${ev.cursor_x},${ev.cursor_y}:${isRisk ? 1 : 0}`;
-    if (fallbackKey === lastScheduledTrajectoryKey) return;
-    lastScheduledTrajectoryKey = fallbackKey;
-    const { nx, ny } = normalizeCoord(ev.cursor_x, ev.cursor_y);
-    enqueueCursorWaypoint({
-      nx,
-      ny,
-      pulse: ev.type !== "point_at",
-      risk: isRisk,
-      isDragMove: false,
-      isDragStart: false,
-      holdBeforeMs: 0,
-    });
-  }
-}
-
-function beginNextCursorFlight(now: number): void {
-  const next = cursorQueue.shift();
-  if (!next) return;
-
-  if (!agentCursor.hasPositioned) {
-    agentCursor.hasPositioned = true;
-    agentCursor.visible = true;
-    agentCursor.bornAt = now;
-    agentCursor.nx = next.nx;
-    agentCursor.ny = next.ny;
-    agentCursor.fromNx = next.nx;
-    agentCursor.fromNy = next.ny;
-    agentCursor.toNx = next.nx;
-    agentCursor.toNy = next.ny;
-    agentCursor.risk = next.risk;
-    agentCursor.lastActiveAt = now;
-    agentCursor.isDragging = false;
-    agentCursor.inFlight = false;
-    agentCursor.activeSegment = null;
-    if (next.pulse) {
-      agentCursor.pressedAt = now;
-      pushClickRingNormalized(next.nx, next.ny, next.risk ? "risk" : "gemini");
-    } else if (next.isDragStart) {
-      agentCursor.pressedAt = now;
-    }
-    if (cursorQueue.length > 0) {
-      beginNextCursorFlight(now);
-    }
-    return;
-  }
-
-  const sx = agentCursor.nx;
-  const sy = agentCursor.ny;
-  const dist = Math.hypot(next.nx - sx, next.ny - sy);
-
-  agentCursor.fromNx = sx;
-  agentCursor.fromNy = sy;
-  agentCursor.toNx = next.nx;
-  agentCursor.toNy = next.ny;
-  agentCursor.risk = next.risk;
-  agentCursor.pulseOnArrive = next.pulse;
-  agentCursor.isDragging = next.isDragMove;
-  agentCursor.lastActiveAt = now;
-
-  const baseMs = next.isDragMove ? 290 : 165;
-  agentCursor.flightDurationMs = dist < 0.004 ? 30 : Math.round(baseMs + Math.min(1, dist * 1.1) * (next.isDragMove ? 180 : 135));
-  agentCursor.flightStartAt = now + next.holdBeforeMs;
-  agentCursor.inFlight = true;
-
-  if (next.isDragMove) {
-    agentCursor.pressedAt = now;
-  }
-
-  if (dist >= 0.004) {
-    const seg: MotionSegment = {
-      fromNx: sx,
-      fromNy: sy,
-      toNx: next.nx,
-      toNy: next.ny,
-      currentNx: sx,
-      currentNy: sy,
-      drag: next.isDragMove,
-      done: false,
-      arrivedAt: 0,
-      ttlMs: next.isDragMove ? DRAG_TRAIL_TTL_MS : MOVE_TRAIL_TTL_MS,
-    };
-    motionSegments.push(seg);
-    if (motionSegments.length > 10) {
-      motionSegments.splice(0, motionSegments.length - 10);
-    }
-    agentCursor.activeSegment = seg;
-  } else {
-    agentCursor.activeSegment = null;
-  }
-}
-
-function stepAgentCursor(now: number): void {
-  if (humanControl) {
-    agentCursor.inFlight = false;
-    agentCursor.isDragging = false;
-    agentCursor.activeSegment = null;
-    cursorQueue.length = 0;
-    motionSegments.length = 0;
-    return;
-  }
-
-  const s = controlState.toLowerCase();
-  const computerUseActive =
-    hasActiveTask || s === "thinking" || s === "acting" || s === "executing" || highRisk.active;
-
-  if (computerUseActive && agentCursor.visible) {
-    agentCursor.lastActiveAt = now;
-  }
-
-  if (!agentCursor.inFlight && cursorQueue.length > 0) {
-    beginNextCursorFlight(now);
-  }
-
-  if (agentCursor.inFlight) {
-    if (now < agentCursor.flightStartAt) {
-      return;
-    }
-    const rawT = Math.min(1, Math.max(0, (now - agentCursor.flightStartAt) / Math.max(1, agentCursor.flightDurationMs)));
-    const eased = 1 - Math.pow(1 - rawT, 3);
-
-    const nx = agentCursor.fromNx + (agentCursor.toNx - agentCursor.fromNx) * eased;
-    const ny = agentCursor.fromNy + (agentCursor.toNy - agentCursor.fromNy) * eased;
-
-    agentCursor.nx = nx;
-    agentCursor.ny = ny;
-    agentCursor.lastActiveAt = now;
-
-    if (agentCursor.activeSegment) {
-      agentCursor.activeSegment.currentNx = nx;
-      agentCursor.activeSegment.currentNy = ny;
-    }
-
-    if (rawT >= 1) {
-      agentCursor.inFlight = false;
-      agentCursor.nx = agentCursor.toNx;
-      agentCursor.ny = agentCursor.toNy;
-      if (agentCursor.activeSegment) {
-        agentCursor.activeSegment.currentNx = agentCursor.toNx;
-        agentCursor.activeSegment.currentNy = agentCursor.toNy;
-        agentCursor.activeSegment.done = true;
-        agentCursor.activeSegment.arrivedAt = now;
-        agentCursor.activeSegment = null;
-      }
-      if (agentCursor.pulseOnArrive) {
-        agentCursor.pressedAt = now;
-        pushClickRingNormalized(agentCursor.nx, agentCursor.ny, agentCursor.risk ? "risk" : "gemini");
-      }
-      agentCursor.isDragging = false;
-      if (cursorQueue.length > 0) {
-        beginNextCursorFlight(now);
-      }
-    }
-  }
-
-  for (let i = motionSegments.length - 1; i >= 0; i--) {
-    const seg = motionSegments[i];
-    if (seg.done && now - seg.arrivedAt >= seg.ttlMs) {
-      motionSegments.splice(i, 1);
-    }
-  }
-
-  if (
-    agentCursor.visible &&
-    !computerUseActive &&
-    !agentCursor.inFlight &&
-    cursorQueue.length === 0 &&
-    now - agentCursor.lastActiveAt >= CURSOR_IDLE_HOLD_MS + CURSOR_FADE_OUT_MS
-  ) {
-    agentCursor.visible = false;
-    agentCursor.hasPositioned = false;
-  }
+function pushClickRingNormalized(
+  nx: number,
+  ny: number,
+  variant: "gemini" | "human" | "risk",
+  bornAt = performance.now()
+): void {
+  rings.push({ nx, ny, bornAt, variant });
 }
 
 function showPointAtCallout(x: number, y: number, label: string): void {
@@ -1831,7 +1463,12 @@ function lockHighRiskSubmission(): void {
 }
 
 function startHighRisk(ev: OrchestratorEvent): void {
-  scheduleCursorTrajectory(ev, true);
+  agentCursor.schedule(ev, {
+    isRisk: true,
+    now: performance.now(),
+    logicalWidth,
+    logicalHeight,
+  });
   highRisk.active = true;
   highRisk.submitted = false;
   highRisk.startedAt = performance.now();
@@ -1922,20 +1559,23 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     el.viewportFrame.focus({ preventScroll: true });
   }
 
-  if (evType === "high_risk_approved" || evType === "high_risk_rejected") {
+  if (evType === "high_risk_approved") {
     clearHighRisk();
-    agentCursor.risk = false;
+    agentCursor.clearRisk(false);
+  } else if (evType === "high_risk_rejected") {
+    clearHighRisk();
+    agentCursor.clearRisk(true);
   } else if (evType === "high_risk" || (isRiskState(controlState) && !highRisk.active && (ev.high_risk_action || ev.action_line))) {
     startHighRisk(ev);
   }
 
-  if (
-    evType === "action_parsed" ||
-    evType === "executing" ||
-    evType === "acting" ||
-    evType === "point_at"
-  ) {
-    scheduleCursorTrajectory(ev, false);
+  if (evType === "executing" || evType === "acting" || evType === "point_at") {
+    agentCursor.schedule(ev, {
+      isRisk: false,
+      now: performance.now(),
+      logicalWidth,
+      logicalHeight,
+    });
   }
 
   switch (evType) {
@@ -1962,7 +1602,7 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
 
     case "instruction":
     case "steered": {
-      lastScheduledTrajectoryKey = "";
+      agentCursor.resetDedup();
       humanControl = false;
       const msg = (ev.message || "").trim();
       if (msg) {
@@ -2011,9 +1651,7 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     case "stopped":
       flushAudioPlayback();
       closeStreamingActiveMessage();
-      cursorQueue.length = 0;
-      agentCursor.inFlight = false;
-      agentCursor.isDragging = false;
+      agentCursor.stop();
       pointAtCallout = null;
       setActiveMessage("STOPPED", "neutral", "Task stopped.");
       break;
@@ -2283,13 +1921,14 @@ function drawCursorTrajectory(
   cssW: number,
   cssH: number
 ): void {
-  if (humanControl || motionSegments.length === 0) return;
+  const segments = agentCursor.segments;
+  if (humanControl || segments.length === 0) return;
 
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  for (const seg of motionSegments) {
+  for (const seg of segments) {
     let alpha = 1;
     if (seg.done) {
       const age = now - seg.arrivedAt;
@@ -2304,8 +1943,8 @@ function drawCursorTrajectory(
     const y2 = seg.currentNy * cssH;
     if (Math.hypot(x2 - x1, y2 - y1) < 1) continue;
 
-    const lineAlpha = seg.drag ? alpha * 0.92 : alpha * 0.62;
-    const lineWidth = seg.drag ? 2.8 : 1.9;
+    const lineAlpha = alpha * 0.92;
+    const lineWidth = 2.8;
 
     ctx.beginPath();
     ctx.moveTo(x1, y1);
@@ -2315,7 +1954,7 @@ function drawCursorTrajectory(
     ctx.stroke();
 
     const grad = ctx.createLinearGradient(x1, y1, x2 + 0.5, y2 + 0.5);
-    grad.addColorStop(0, `rgba(66, 133, 244, ${(lineAlpha * (seg.drag ? 0.95 : 0.3)).toFixed(3)})`);
+    grad.addColorStop(0, `rgba(66, 133, 244, ${(lineAlpha * 0.95).toFixed(3)})`);
     grad.addColorStop(0.54, `rgba(155, 114, 203, ${lineAlpha.toFixed(3)})`);
     grad.addColorStop(1, `rgba(217, 101, 112, ${lineAlpha.toFixed(3)})`);
 
@@ -2326,18 +1965,16 @@ function drawCursorTrajectory(
     ctx.lineWidth = lineWidth;
     ctx.stroke();
 
-    if (seg.drag) {
-      ctx.save();
-      ctx.globalAlpha = alpha * 0.95;
-      ctx.beginPath();
-      ctx.arc(x1, y1, 4.2, 0, Math.PI * 2);
-      ctx.fillStyle = "#4285F4";
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = "#FFFFFF";
-      ctx.stroke();
-      ctx.restore();
-    }
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.95;
+    ctx.beginPath();
+    ctx.arc(x1, y1, 4.2, 0, Math.PI * 2);
+    ctx.fillStyle = "#4285F4";
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.stroke();
+    ctx.restore();
   }
 
   ctx.restore();
@@ -2349,24 +1986,25 @@ function drawGeminiCuaCursor(
   cssW: number,
   cssH: number
 ): void {
-  if (humanControl || !agentCursor.visible || !agentCursor.hasPositioned) return;
+  const cur = agentCursor.state;
+  if (humanControl || !cur.visible || !cur.hasPositioned) return;
 
   const s = controlState.toLowerCase();
   const activeTaskOrMove =
     hasActiveTask ||
-    agentCursor.inFlight ||
-    cursorQueue.length > 0 ||
+    cur.inFlight ||
+    agentCursor.queueLength > 0 ||
     s === "thinking" ||
     s === "acting" ||
     s === "executing" ||
     highRisk.active;
 
   let opacity = 1;
-  const fadeIn = Math.min(1, (now - agentCursor.bornAt) / 120);
+  const fadeIn = Math.min(1, (now - cur.bornAt) / 120);
   opacity *= fadeIn;
 
   if (!activeTaskOrMove) {
-    const idleElapsed = now - agentCursor.lastActiveAt;
+    const idleElapsed = now - cur.lastActiveAt;
     if (idleElapsed > CURSOR_IDLE_HOLD_MS) {
       const fadeOut = 1 - (idleElapsed - CURSOR_IDLE_HOLD_MS) / CURSOR_FADE_OUT_MS;
       opacity *= Math.max(0, Math.min(1, fadeOut));
@@ -2376,11 +2014,11 @@ function drawGeminiCuaCursor(
   }
   if (opacity <= 0.01) return;
 
-  const x = agentCursor.nx * cssW;
-  const y = agentCursor.ny * cssH;
+  const x = cur.nx * cssW;
+  const y = cur.ny * cssH;
 
-  let scale = agentCursor.isDragging ? 0.90 : 1;
-  const pressAge = now - agentCursor.pressedAt;
+  let scale = cur.isDragging ? 0.90 : 1;
+  const pressAge = now - cur.pressedAt;
   if (pressAge >= 0 && pressAge < 200) {
     const p = pressAge / 200;
     scale *= 1 - 0.14 * Math.sin(p * Math.PI);
@@ -2390,7 +2028,7 @@ function drawGeminiCuaCursor(
   ctx.globalAlpha = opacity;
   ctx.translate(x, y);
   ctx.scale(scale, scale);
-  drawGeminiPointerShape(ctx, agentCursor.risk);
+  drawGeminiPointerShape(ctx, cur.risk);
   ctx.restore();
 }
 
@@ -2434,12 +2072,24 @@ function setupCanvasOverlay(): void {
       }
     }
 
-    stepAgentCursor(now);
+    const s = controlState.toLowerCase();
+    const computerUseActive =
+      hasActiveTask || s === "thinking" || s === "acting" || s === "executing" || highRisk.active;
+    const newRings = agentCursor.step(now, {
+      humanControl,
+      computerUseActive,
+      logicalWidth,
+      logicalHeight,
+    });
+    for (const ring of newRings) {
+      pushClickRingNormalized(ring.nx, ring.ny, ring.variant, now);
+    }
 
+    const cur = agentCursor.state;
     const dragActive = canInjectDirectInput() && Boolean(viewportPress?.moved);
     const active =
-      (!humanControl && agentCursor.visible && agentCursor.hasPositioned) ||
-      (!humanControl && motionSegments.length > 0) ||
+      (!humanControl && cur.visible && cur.hasPositioned) ||
+      (!humanControl && agentCursor.segments.length > 0) ||
       rings.length > 0 ||
       pointAtCallout !== null ||
       dragActive;
