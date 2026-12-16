@@ -41,6 +41,8 @@ func IsHighRiskElement(title, description, role string) bool {
 	}
 
 	normalized := normalizeSpacesLower(combined)
+	normalized = strings.ReplaceAll(normalized, "press tab then enter to remove suggestion", "")
+	normalized = strings.ReplaceAll(normalized, "to remove suggestion", "")
 	for _, kw := range highRiskEnglishKeywords {
 		if containsWordBounded(normalized, kw) {
 			return true

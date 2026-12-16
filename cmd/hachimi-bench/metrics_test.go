@@ -254,7 +254,7 @@ func TestRunTaskHighRiskWatchPollerAndMetrics(t *testing.T) {
 			n := execCalls.Add(1)
 			seq := captureSeq.Add(1)
 			status := "STATIC"
-			if n == 2 {
+			if n == 1 {
 				status = "NO_CHANGE"
 			}
 			frameBytes := []byte(fmt.Sprintf("jpeg-exec-frame-%d", seq))

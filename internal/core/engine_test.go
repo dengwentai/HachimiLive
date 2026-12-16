@@ -169,8 +169,9 @@ type fakeDriver struct {
 	height         int
 	captureJPEG    []byte
 	zoomCaptureBox *NormBox
-	axSnap         AXSnapshot
-	elements       map[[2]int]ElementInfo
+	axSnap          AXSnapshot
+	axSnapshotCalls int
+	elements        map[[2]int]ElementInfo
 	chunks         []ExecuteChunkRequest
 	canceledChunks []uint64
 	windows        []WindowSummary
@@ -264,6 +265,7 @@ func (d *fakeDriver) GetElementAt(_ context.Context, x, y int) (ElementInfo, err
 func (d *fakeDriver) CaptureAXSnapshot(_ context.Context) (AXSnapshot, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.axSnapshotCalls++
 	return d.axSnap, nil
 }
 
@@ -537,6 +539,7 @@ func TestSingleFlightFenceSuppressesWatchDuringActAndStreamsInWatch(t *testing.T
 		ToolCalls: []LiveToolCall{
 			{ID: "c1", Name: "click", Args: map[string]any{"x": 100, "y": 100}},
 			{ID: "c2", Name: "click", Args: map[string]any{"x": 200, "y": 200}},
+			{ID: "c_done", Name: "done", Args: map[string]any{"summary": "done"}},
 		},
 	}
 
@@ -581,16 +584,26 @@ func TestSingleFlightFenceSuppressesWatchDuringActAndStreamsInWatch(t *testing.T
 	sess.mu.Lock()
 	batchResp := sess.toolResps[1]
 	sess.mu.Unlock()
-	if len(batchResp) != 2 || batchResp[0].ID != "c1" || batchResp[1].ID != "c2" || batchResp[1].Response["skipped"] != "fenced_inspect_updated_frame" {
+	if len(batchResp) != 3 ||
+		batchResp[0].ID != "c1" || batchResp[0].Response["ok"] != true || batchResp[0].Response["executed_count"] != 2 ||
+		batchResp[1].ID != "c2" || batchResp[1].Response["ok"] != true || batchResp[1].Response["speculative"] != true ||
+		batchResp[2].ID != "c_done" || batchResp[2].Response["skipped"] != "fenced_inspect_updated_frame" {
 		t.Fatalf("unexpected batch responses: %+v", batchResp)
+	}
+	if !orch.HasActiveTask() {
+		t.Fatal("fenced c_done must not finish active task")
 	}
 
 	drv.mu.Lock()
 	executedCount := len(drv.chunks)
+	mergedActionCount := 0
+	if executedCount > 0 {
+		mergedActionCount = len(drv.chunks[0].Actions)
+	}
 	drv.executeHook = nil
 	drv.mu.Unlock()
-	if executedCount != 1 {
-		t.Fatalf("expected exactly 1 driver chunk executed, got %d", executedCount)
+	if executedCount != 1 || mergedActionCount != 2 {
+		t.Fatalf("expected 1 merged driver chunk with 2 actions, got chunks=%d actions=%d", executedCount, mergedActionCount)
 	}
 
 	sess.eventsCh <- LiveServerEvent{
@@ -1314,6 +1327,383 @@ func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
 	sess.mu.Unlock()
 	if len(trResp.JPEGs) != 2 || string(trResp.JPEGs[0]) != "toast-peak-frame" || string(trResp.JPEGs[1]) != "toast-settled-frame" {
 		t.Fatalf("TRANSIENT must deliver both temporal keyframes, got %q", trResp.JPEGs)
+	}
+}
+
+func TestAudioInterruptedDoesNotCancelActiveToolChunk(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	blockAct := make(chan struct{})
+	ctxErrCh := make(chan error, 1)
+	drv.executeHook = func(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		select {
+		case <-blockAct:
+		case <-ctx.Done():
+		}
+		ctxErrCh <- ctx.Err()
+		if ctx.Err() != nil {
+			return ChunkResult{}, ctx.Err()
+		}
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			LayerUsed:     "CG",
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameStatic,
+				PNGs:   [][]byte{[]byte("post-interrupt-click")},
+			},
+		}, nil
+	}
+
+	cfg := DefaultLiveConfig()
+	cfg.Mode = LiveModeVoice
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Click target button"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "int-1",
+			Name: "click",
+			Args: map[string]any{"x": 250, "y": 250},
+		}},
+	}
+
+	select {
+	case <-drv.chunkEnter:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ExecuteChunk to start")
+	}
+
+	if orch.State() != StateActing {
+		t.Fatalf("State() = %s, want acting", orch.State())
+	}
+
+	sess.eventsCh <- LiveServerEvent{Interrupted: true}
+	collector.waitForType(t, "audio_interrupted")
+
+	close(blockAct)
+
+	var gotCtxErr error
+	select {
+	case gotCtxErr = <-ctxErrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ExecuteChunk to exit")
+	}
+
+	drv.mu.Lock()
+	canceled := append([]uint64(nil), drv.canceledChunks...)
+	drv.mu.Unlock()
+	if len(canceled) != 0 {
+		t.Errorf("expected no canceled chunks on audio_interrupted, got %v", canceled)
+	}
+	if gotCtxErr != nil {
+		t.Fatalf("expected active ExecuteChunk ctx.Err() == nil on audio_interrupted, got %v", gotCtxErr)
+	}
+
+	sess.waitFor(t, "tool response after audio_interrupted", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	sess.mu.Lock()
+	resp := sess.toolResps[0][0]
+	sess.mu.Unlock()
+	if resp.ID != "int-1" || resp.Response["ok"] != true {
+		t.Fatalf("unexpected tool response after audio_interrupted: %+v", resp)
+	}
+	if len(resp.JPEGs) != 1 || string(resp.JPEGs[0]) != "post-interrupt-click" {
+		t.Fatalf("unexpected tool response JPEGs: %q", resp.JPEGs)
+	}
+}
+
+func TestPinnedGoalDoneDoubtGateAndVoiceContinuationNudge(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	cfg := DefaultLiveConfig()
+	cfg.Mode = LiveModeVoice
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Solve the daily chess puzzle"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess.eventsCh <- LiveServerEvent{InputTranscription: "Do not view the solution"}
+	collector.waitForType(t, "voice_user")
+
+	sess.eventsCh <- LiveServerEvent{TurnComplete: true}
+	sess.waitFor(t, "voice continuation nudge SendInitialTurn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 2 })
+
+	sess.mu.Lock()
+	nudgeText := sess.initialTurns[1].Text
+	sess.mu.Unlock()
+	if !strings.Contains(nudgeText, "Solve the daily chess puzzle") || !strings.Contains(nudgeText, "Do not view the solution") {
+		t.Fatalf("continuation nudge missing goal or constraint: %q", nudgeText)
+	}
+
+	sess.eventsCh <- LiveServerEvent{TurnComplete: true}
+	sess.eventsCh <- LiveServerEvent{PromptTokens: 1}
+	collector.waitForType(t, "usage")
+
+	sess.mu.Lock()
+	nudgeCount := len(sess.initialTurns)
+	sess.mu.Unlock()
+	if nudgeCount != 2 {
+		t.Fatalf("second empty TurnComplete triggered extra SendInitialTurn: got %d, want 2", nudgeCount)
+	}
+
+	drv.mu.Lock()
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			LayerUsed:     "CG",
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameNoChange,
+				PNGs:   [][]byte{[]byte("chess-no-change-jpeg")},
+			},
+		}, nil
+	}
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "chess-click-1",
+			Name: "click",
+			Args: map[string]any{"x": 400, "y": 400},
+		}},
+	}
+	sess.waitFor(t, "NO_CHANGE click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	sess.mu.Lock()
+	clickResp := sess.toolResps[0][0].Response
+	sess.mu.Unlock()
+	pinnedGoal, _ := clickResp["pinned_goal"].(string)
+	if !strings.Contains(pinnedGoal, "Solve the daily chess puzzle") || !strings.Contains(pinnedGoal, "Do not view the solution") {
+		t.Fatalf("NO_CHANGE tool response missing pinned_goal with goal and constraint: %+v", clickResp)
+	}
+
+	drv.mu.Lock()
+	drv.captureJPEG = []byte("done-doubt-fresh-jpeg")
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "chess-done-1",
+			Name: "done",
+			Args: map[string]any{"summary": "Solved daily puzzle"},
+		}},
+	}
+	sess.waitFor(t, "held done response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+
+	sess.mu.Lock()
+	holdResp := sess.toolResps[1][0]
+	sess.mu.Unlock()
+	if holdResp.Response["hold_done"] != true {
+		t.Fatalf("expected hold_done=true right after NO_CHANGE, got %+v", holdResp.Response)
+	}
+	if len(holdResp.JPEGs) != 1 || string(holdResp.JPEGs[0]) != "done-doubt-fresh-jpeg" {
+		t.Fatalf("expected 1 fresh JPEG on held done, got %q", holdResp.JPEGs)
+	}
+	if !orch.HasActiveTask() || orch.State() != StateThinking {
+		t.Fatalf("held done must keep task active in StateThinking, got hasTask=%v state=%s", orch.HasActiveTask(), orch.State())
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "chess-done-2",
+			Name: "done",
+			Args: map[string]any{"summary": "Confirmed puzzle solved"},
+		}},
+	}
+	doneEv := collector.waitForType(t, "done")
+	if doneEv.Message != "Confirmed puzzle solved" {
+		t.Fatalf("done message = %q, want %q", doneEv.Message, "Confirmed puzzle solved")
+	}
+	if orch.HasActiveTask() {
+		t.Fatalf("expected HasActiveTask() == false after second done")
+	}
+}
+
+func TestSpeculativeMultiToolBatchingAndPartialAbort(t *testing.T) {
+	t.Run("MergedSpeculativeClicksAndFencedDone", func(t *testing.T) {
+		dialer := &fakeLiveDialer{}
+		drv := newFakeDriver()
+		collector := newEventCollector()
+		orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+		defer orch.Close()
+
+		if err := orch.SubmitInstruction("Click two controls then finish"); err != nil {
+			t.Fatalf("SubmitInstruction: %v", err)
+		}
+		sess := dialer.latestSession()
+		sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+		sess.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{
+				{ID: "c1", Name: "click", Args: map[string]any{"x": 100, "y": 100}},
+				{ID: "c2", Name: "click", Args: map[string]any{"x": 200, "y": 200}},
+				{ID: "c_done", Name: "done", Args: map[string]any{"summary": "Completed"}},
+			},
+		}
+		sess.waitFor(t, "speculative batch responses", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+		drv.mu.Lock()
+		chunks := append([]ExecuteChunkRequest(nil), drv.chunks...)
+		drv.mu.Unlock()
+		if len(chunks) != 1 || len(chunks[0].Actions) != 2 {
+			t.Fatalf("expected 1 merged chunk with 2 actions, got %+v", chunks)
+		}
+		if chunks[0].AbortDiffThreshold != DefaultBatchAbortDiffThreshold {
+			t.Fatalf("AbortDiffThreshold = %v, want %v", chunks[0].AbortDiffThreshold, DefaultBatchAbortDiffThreshold)
+		}
+
+		sess.mu.Lock()
+		resps := append([]LiveToolResponse(nil), sess.toolResps[0]...)
+		sess.mu.Unlock()
+		if len(resps) != 3 {
+			t.Fatalf("expected 3 tool responses, got %d: %+v", len(resps), resps)
+		}
+		if resps[0].ID != "c1" || resps[0].Response["ok"] != true || resps[0].Response["executed_count"] != 2 {
+			t.Fatalf("c1 response = %+v, want ok=true executed_count=2", resps[0])
+		}
+		if resps[1].ID != "c2" || resps[1].Response["ok"] != true || resps[1].Response["speculative"] != true {
+			t.Fatalf("c2 response = %+v, want ok=true speculative=true", resps[1])
+		}
+		if resps[2].ID != "c_done" || resps[2].Response["skipped"] != "fenced_inspect_updated_frame" {
+			t.Fatalf("c_done response = %+v, want skipped=fenced_inspect_updated_frame", resps[2])
+		}
+		if !orch.HasActiveTask() {
+			t.Fatal("fenced done must not finish active task")
+		}
+	})
+
+	t.Run("PartialAbortMarksUnexecutedToolsSkipped", func(t *testing.T) {
+		dialer := &fakeLiveDialer{}
+		drv := newFakeDriver()
+		drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+			return ChunkResult{
+				ChunkID:       req.ChunkID,
+				ExecutedCount: 1,
+				AbortedReason: "diff_threshold_exceeded",
+				LayerUsed:     "CG",
+				Frame: FrameBundle{
+					Width:  1280,
+					Height: 800,
+					Status: FrameDynamic,
+					PNGs:   [][]byte{[]byte("aborted-mid-speculative-batch")},
+				},
+			}, nil
+		}
+		collector := newEventCollector()
+		orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+		defer orch.Close()
+
+		if err := orch.SubmitInstruction("Click three controls"); err != nil {
+			t.Fatalf("SubmitInstruction: %v", err)
+		}
+		sess := dialer.latestSession()
+		sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+		sess.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{
+				{ID: "s1", Name: "click", Args: map[string]any{"x": 150, "y": 150}},
+				{ID: "s2", Name: "click", Args: map[string]any{"x": 250, "y": 250}},
+				{ID: "s3", Name: "click", Args: map[string]any{"x": 350, "y": 350}},
+			},
+		}
+		sess.waitFor(t, "partial abort batch responses", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+		drv.mu.Lock()
+		chunks := append([]ExecuteChunkRequest(nil), drv.chunks...)
+		drv.mu.Unlock()
+		if len(chunks) != 1 || len(chunks[0].Actions) != 3 || chunks[0].AbortDiffThreshold != DefaultBatchAbortDiffThreshold {
+			t.Errorf("expected 1 merged chunk of 3 actions with AbortDiffThreshold=%v, got %+v", DefaultBatchAbortDiffThreshold, chunks)
+		}
+
+		sess.mu.Lock()
+		resps := append([]LiveToolResponse(nil), sess.toolResps[0]...)
+		sess.mu.Unlock()
+		if len(resps) != 3 {
+			t.Fatalf("expected 3 tool responses, got %d: %+v", len(resps), resps)
+		}
+		if resps[0].ID != "s1" || resps[0].Response["executed_count"] != 1 || resps[0].Response["aborted_reason"] != "diff_threshold_exceeded" {
+			t.Fatalf("s1 response = %+v, want executed_count=1 aborted_reason=diff_threshold_exceeded", resps[0])
+		}
+		if resps[1].ID != "s2" || resps[1].Response["skipped"] != "diff_threshold_exceeded" {
+			t.Fatalf("s2 response = %+v, want skipped=diff_threshold_exceeded", resps[1])
+		}
+		if resps[2].ID != "s3" || resps[2].Response["skipped"] != "diff_threshold_exceeded" {
+			t.Fatalf("s3 response = %+v, want skipped=diff_threshold_exceeded", resps[2])
+		}
+	})
+}
+
+func TestCheckedClickHitSkipsAXSnapshotFetch(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.elements[[2]int{320, 400}] = ElementInfo{
+		Found: true,
+		Role:  "Button",
+		Title: "Submit",
+	}
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			LayerUsed:     "CG",
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameNoChange,
+				PNGs:   [][]byte{[]byte("submit-no-change-jpeg")},
+			},
+		}, nil
+	}
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Click Submit"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	drv.mu.Lock()
+	drv.axSnapshotCalls = 0
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "hit-1",
+			Name: "click",
+			Args: map[string]any{"x": 250, "y": 500, "target": "Submit"},
+		}},
+	}
+	sess.waitFor(t, "checked click hit response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	drv.mu.Lock()
+	axCalls := drv.axSnapshotCalls
+	chunks := append([]ExecuteChunkRequest(nil), drv.chunks...)
+	drv.mu.Unlock()
+
+	if len(chunks) != 1 || len(chunks[0].Actions) != 1 || chunks[0].Actions[0].X != 320 || chunks[0].Actions[0].Y != 400 {
+		t.Fatalf("expected 1 click at (320,400), got %+v", chunks)
+	}
+	if axCalls != 0 {
+		t.Fatalf("CaptureAXSnapshot calls during ClickCheckHit = %d, want 0", axCalls)
 	}
 }
 

@@ -36,11 +36,20 @@ const (
 	toolKindDone
 )
 
+type speculativeCallRange struct {
+	call     LiveToolCall
+	startIdx int
+	endIdx   int
+}
+
 type decodedTool struct {
 	kind               toolKind
 	actions            []Action
 	actionLine         string
 	abortDiffThreshold float64
+	speculativeCalls   []speculativeCallRange
+	executedActions    int
+	abortedReason      string
 	normX1             NormCoord
 	normY1             NormCoord
 	normX2             NormCoord
@@ -95,7 +104,8 @@ type Orchestrator struct {
 	warmCancel  context.CancelFunc
 
 	hasActiveTask bool
-	activeTask    string
+	guard         taskGuard
+	axCache       axCache
 
 	screenW int
 	screenH int
@@ -221,7 +231,7 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	}
 	o.frameEpoch++
 	o.hasActiveTask = true
-	o.activeTask = trimmed
+	o.guard.Start(trimmed)
 	o.pending = nil
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
@@ -266,10 +276,11 @@ func (o *Orchestrator) Steer(instruction string) error {
 	chunkToCancel := o.cancelInFlightLocked()
 	o.frameEpoch++
 	o.hasActiveTask = true
-	o.activeTask = trimmed
+	o.guard.AddConstraint(trimmed)
 	o.pending = nil
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
+	o.axCache.Invalidate()
 	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	o.state = StateThinking
@@ -481,7 +492,7 @@ func (o *Orchestrator) StopTask() {
 	o.frameEpoch++
 	o.pending = nil
 	o.hasActiveTask = false
-	o.activeTask = ""
+	o.guard.Reset()
 	o.hasAXHash = false
 	o.deadClicks.Reset()
 	o.wrongClick.Clear()
@@ -505,9 +516,10 @@ func (o *Orchestrator) ClearSession() {
 	o.turn = 0
 	o.pending = nil
 	o.hasActiveTask = false
-	o.activeTask = ""
+	o.guard.Reset()
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
+	o.axCache.Invalidate()
 	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	o.lastPromptTokens = 0
@@ -577,13 +589,16 @@ func (o *Orchestrator) RejectHighRisk() {
 		respPayload["ax_snapshot"] = axText
 	}
 
-	responses := make([]LiveToolResponse, 0, 1+len(p.extraCalls))
+	responses := make([]LiveToolResponse, 0, 1+len(p.decoded.speculativeCalls)+len(p.extraCalls))
 	responses = append(responses, LiveToolResponse{
 		ID:       p.call.ID,
 		Name:     p.call.Name,
 		Response: respPayload,
 		JPEGs:    jpegs,
 	})
+	for _, spec := range p.decoded.speculativeCalls {
+		responses = append(responses, skippedToolResponse(spec.call, "rejected_by_user"))
+	}
 	for _, extra := range p.extraCalls {
 		responses = append(responses, fencedToolResponse(extra))
 	}
@@ -626,6 +641,7 @@ func (o *Orchestrator) ResumeFromHuman() {
 	}
 	o.frameEpoch++
 	o.hasAXHash = false
+	o.axCache.Invalidate()
 	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	sess := o.session
@@ -776,7 +792,7 @@ func (o *Orchestrator) HasActiveTask() bool {
 func (o *Orchestrator) ActiveTaskSummary() string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.activeTask
+	return o.guard.Goal()
 }
 
 func (o *Orchestrator) LiveConnected() bool {
@@ -801,7 +817,8 @@ func (o *Orchestrator) Close() {
 	o.frameEpoch++
 	o.pending = nil
 	o.hasActiveTask = false
-	o.activeTask = ""
+	o.guard.Reset()
+	o.axCache.Invalidate()
 	o.state = StateIdle
 	o.mu.Unlock()
 
@@ -1027,9 +1044,11 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	if text := strings.TrimSpace(ev.InputTranscription); text != "" {
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
-			if !o.hasActiveTask || o.activeTask == "" {
+			if !o.hasActiveTask || o.guard.Goal() == "" {
 				o.hasActiveTask = true
-				o.activeTask = text
+				o.guard.Start(text)
+			} else {
+				o.guard.AddConstraint(text)
 			}
 			o.deadClicks.Reset()
 			o.wrongClick.Clear()
@@ -1075,24 +1094,13 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	}
 
 	if ev.Interrupted {
-		var chunkToCancel uint64
 		var intEv *OrchestratorEvent
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
-			if o.state == StateActing {
-				chunkToCancel = o.cancelInFlightLocked()
-				o.frameEpoch++
-				if o.cfg.Mode == LiveModeVoice {
-					o.state = StateWatching
-				} else {
-					o.state = StateThinking
-				}
-			}
 			e := o.snapshotEventLocked("audio_interrupted")
 			intEv = &e
 		}
 		o.mu.Unlock()
-		o.cancelDriverChunk(chunkToCancel)
 		if intEv != nil {
 			o.deliverEvent(*intEv)
 		}
@@ -1104,9 +1112,23 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 
 	if ev.TurnComplete {
 		var turnEv *OrchestratorEvent
+		var nudgeGoal string
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
-			if o.state == StateThinking && o.cfg.Mode == LiveModeVoice {
+			if o.hasActiveTask &&
+				o.state != StateActing &&
+				o.state != StateAwaitingApproval &&
+				o.state != StateHumanActive &&
+				o.state != StatePaused {
+				if goal, ok := o.guard.TakeContinuationNudge(); ok {
+					o.state = StateThinking
+					o.thinkStart = time.Now()
+					nudgeGoal = goal
+					e := o.snapshotEventLocked("state")
+					turnEv = &e
+				}
+			}
+			if nudgeGoal == "" && o.state == StateThinking && o.cfg.Mode == LiveModeVoice {
 				o.state = StateWatching
 				e := o.snapshotEventLocked("state")
 				turnEv = &e
@@ -1115,6 +1137,9 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		o.mu.Unlock()
 		if turnEv != nil {
 			o.deliverEvent(*turnEv)
+		}
+		if nudgeGoal != "" {
+			go o.nudgeContinuation(sess, sessGen, nudgeGoal)
 		}
 	}
 
@@ -1208,10 +1233,12 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 	turn := o.turn
 	o.reconnectAttempts = 0
 	o.state = StateActing
+	o.guard.OnToolDispatched()
 	if !o.hasActiveTask {
 		o.hasActiveTask = true
-		if o.activeTask == "" {
-			o.activeTask = primary.Name
+		if o.guard.Goal() == "" {
+			o.guard.Start(primary.Name)
+			o.guard.OnToolDispatched()
 		}
 	}
 	inferLatencyMs := int64(0)
@@ -1245,6 +1272,9 @@ func (o *Orchestrator) executeToolBatch(
 	o.videoSendMu.Unlock()
 
 	dec, decErr := decodeToolCall(primary, screenW, screenH)
+	if decErr == nil && len(extras) > 0 && (dec.kind == toolKindActions || dec.kind == toolKindBatch) {
+		extras = mergeSpeculativeToolCalls(&dec, extras, screenW, screenH)
+	}
 
 	o.mu.Lock()
 	if o.closed || ctx.Err() != nil || o.frameEpoch != epoch || o.sessionGen != sessGen {
@@ -1280,6 +1310,9 @@ func (o *Orchestrator) executeToolBatch(
 	}
 
 	if decErr != nil {
+		o.mu.Lock()
+		o.guard.OnStepOutcome(true)
+		o.mu.Unlock()
 		frame, _ := o.captureFrame(ctx, "latest", nil)
 		jpegs := nonEmptyFrames(frame)
 		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
@@ -1292,6 +1325,9 @@ func (o *Orchestrator) executeToolBatch(
 
 	if dec.kind == toolKindActions || dec.kind == toolKindBatch {
 		if refused := o.applySemanticAndDeadClickGuards(ctx, &dec, screenW); refused != nil {
+			o.mu.Lock()
+			o.guard.OnStepOutcome(true)
+			o.mu.Unlock()
 			frame, _ := o.captureFrame(ctx, "latest", nil)
 			jpegs := nonEmptyFrames(frame)
 			resp := o.buildResponseMap(ctx, sessGen, refused, FrameNoChange, true)
@@ -1383,6 +1419,11 @@ func (o *Orchestrator) executeToolBatch(
 		if ctx.Err() != nil || openFields == nil {
 			return
 		}
+		okOpen, _ := openFields["ok"].(bool)
+		o.mu.Lock()
+		o.axCache.Invalidate()
+		o.guard.OnStepOutcome(!okOpen)
+		o.mu.Unlock()
 		jpegs := nonEmptyFrames(frame)
 		resp := o.buildResponseMap(ctx, sessGen, openFields, frame.Status, true)
 		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
@@ -1395,6 +1436,12 @@ func (o *Orchestrator) executeToolBatch(
 		if ctx.Err() != nil {
 			return
 		}
+		o.mu.Lock()
+		o.guard.OnStepOutcome(false)
+		if frame.Status != FrameNoChange {
+			o.axCache.Invalidate()
+		}
+		o.mu.Unlock()
 		jpegs := nonEmptyFrames(frame)
 		includeAX := frame.Status != FrameNoChange
 		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
@@ -1418,6 +1465,23 @@ func (o *Orchestrator) executeToolBatch(
 		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, FrameBundle{Status: FrameStatic}, nil, resp, StatePaused, postEv)
 
 	case toolKindDone:
+		o.mu.Lock()
+		holdDone := o.guard.ConsumeDoneHold()
+		o.mu.Unlock()
+		if holdDone {
+			frame, _ := o.captureFrame(ctx, "latest", nil)
+			if ctx.Err() != nil {
+				return
+			}
+			jpegs := nonEmptyFrames(frame)
+			resp := o.buildResponseMap(ctx, sessGen, map[string]any{
+				"ok":        false,
+				"hold_done": true,
+				"reason":    "previous_step_uncertain_verify_screen",
+			}, frame.Status, true)
+			o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
+			return
+		}
 		resp := map[string]any{
 			"ok": true,
 		}
@@ -1444,6 +1508,9 @@ func (o *Orchestrator) runDriverChunkTool(
 	approved bool,
 ) {
 	if o.driver == nil {
+		o.mu.Lock()
+		o.guard.OnStepOutcome(true)
+		o.mu.Unlock()
 		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
 			"ok":    false,
 			"error": "action_driver_unavailable",
@@ -1513,13 +1580,16 @@ func (o *Orchestrator) runDriverChunkTool(
 		frame.Status = FrameStatic
 	}
 
+	dec.executedActions = res.ExecutedCount
+	dec.abortedReason = res.AbortedReason
+
 	fields := map[string]any{
 		"ok": err == nil,
 	}
 	if dec.snappedTo != "" {
 		fields["snapped_to"] = dec.snappedTo
 	}
-	if dec.kind == toolKindBatch || res.AbortedReason != "" {
+	if dec.kind == toolKindBatch || len(dec.speculativeCalls) > 0 || res.AbortedReason != "" {
 		fields["executed_count"] = res.ExecutedCount
 	}
 	if res.AbortedReason != "" {
@@ -1530,6 +1600,12 @@ func (o *Orchestrator) runDriverChunkTool(
 	}
 
 	changed := frame.Status != FrameNoChange
+	o.mu.Lock()
+	o.guard.OnStepOutcome(err != nil || !changed)
+	if changed {
+		o.axCache.Invalidate()
+	}
+	o.mu.Unlock()
 	o.recordChunkClickOutcome(dec.actions, changed)
 
 	includeAX := changed
@@ -1575,19 +1651,17 @@ func (o *Orchestrator) applySemanticAndDeadClickGuards(ctx context.Context, dec 
 			return nil
 		}
 
-		if !snapFetched {
-			if provider, ok := o.driver.(AXSnapshotProvider); ok && provider != nil {
-				axCtx, axCancel := context.WithTimeout(ctx, 300*time.Millisecond)
-				snap, snapErr := provider.CaptureAXSnapshot(axCtx)
-				axCancel()
-				if snapErr == nil {
-					cachedSnap = snap
-				}
+		check := DecideCheckedClick(act.X, act.Y, act.Target, under, AXSnapshot{}, screenW)
+		if check.Outcome != ClickCheckHit {
+			if !snapFetched {
+				cachedSnap = o.getCachedAXSnapshot(ctx)
+				snapFetched = true
 			}
-			snapFetched = true
+			if ctx.Err() != nil {
+				return nil
+			}
+			check = DecideCheckedClick(act.X, act.Y, act.Target, under, cachedSnap, screenW)
 		}
-
-		check := DecideCheckedClick(act.X, act.Y, act.Target, under, cachedSnap, screenW)
 		switch check.Outcome {
 		case ClickCheckMoved:
 			act.X = check.SnapX
@@ -1626,7 +1700,7 @@ func (o *Orchestrator) applySemanticAndDeadClickGuards(ctx context.Context, dec 
 	}
 
 	if snapped {
-		if dec.kind == toolKindBatch {
+		if dec.kind == toolKindBatch || len(dec.speculativeCalls) > 0 {
 			dec.actionLine = fmt.Sprintf("batch(%d): %s", len(dec.actions), formatActionLines(dec.actions))
 		} else {
 			dec.actionLine = formatActionLines(dec.actions)
@@ -1761,30 +1835,6 @@ func (o *Orchestrator) finishToolTurn(
 			o.recordSentFrameLocked(jpg)
 		}
 	}
-	o.mu.Unlock()
-
-	responses := make([]LiveToolResponse, 0, 1+len(extras))
-	responses = append(responses, LiveToolResponse{
-		ID:       primary.ID,
-		Name:     primary.Name,
-		Response: respMap,
-		JPEGs:    jpegs,
-	})
-	for _, extra := range extras {
-		responses = append(responses, fencedToolResponse(extra))
-	}
-
-	sendErr := sess.SendToolResponses(ctx, responses)
-
-	var chunkDoneEv *OrchestratorEvent
-	var finalEv *OrchestratorEvent
-	var errEv *OrchestratorEvent
-
-	o.mu.Lock()
-	if o.closed || ctx.Err() != nil || o.frameEpoch != epoch || o.sessionGen != sessGen {
-		o.mu.Unlock()
-		return
-	}
 	o.actCancel = nil
 	latencyMs := inferLatencyMs
 	if latencyMs <= 0 && !o.thinkStart.IsZero() {
@@ -1803,9 +1853,9 @@ func (o *Orchestrator) finishToolTurn(
 	o.turnAudioBytesOut = 0
 	o.thinkStart = time.Now()
 
-	if dec.kind == toolKindDone {
+	if dec.kind == toolKindDone && nextState == StateIdle {
 		o.hasActiveTask = false
-		o.activeTask = ""
+		o.guard.Reset()
 	}
 	o.state = nextState
 
@@ -1824,8 +1874,9 @@ func (o *Orchestrator) finishToolTurn(
 	cd.VideoFrames = videoFrames
 	cd.AudioBytesOut = audioBytes
 	cd.FrameEpoch = epoch
-	chunkDoneEv = &cd
+	chunkDoneEv := &cd
 
+	var finalEv *OrchestratorEvent
 	if postEv != nil {
 		pe := o.snapshotEventLocked(postEv.Type)
 		pe.Turn = turn
@@ -1848,32 +1899,77 @@ func (o *Orchestrator) finishToolTurn(
 		}
 		finalEv = &pe
 	}
-
-	if sendErr != nil {
-		if o.hasActiveTask && dec.kind != toolKindDone && dec.kind != toolKindAskUser && o.reconnectAttempts < maxAutoReconnects {
-			o.reconnectAttempts++
-			if o.session == sess {
-				o.session = nil
-				o.sessionHasVideoFrame = false
-			}
-			o.state = StateThinking
-			o.mu.Unlock()
-			_ = sess.Close()
-			if chunkDoneEv != nil {
-				o.deliverEvent(*chunkDoneEv)
-			}
-			go o.recoverActiveSession()
-			return
-		}
-		ee := o.snapshotEventLocked("error")
-		ee.Message = sendErr.Error()
-		errEv = &ee
-	}
 	o.mu.Unlock()
 
 	if chunkDoneEv != nil {
 		o.deliverEvent(*chunkDoneEv)
 	}
+
+	responses := make([]LiveToolResponse, 0, 1+len(dec.speculativeCalls)+len(extras))
+	responses = append(responses, LiveToolResponse{
+		ID:       primary.ID,
+		Name:     primary.Name,
+		Response: respMap,
+		JPEGs:    jpegs,
+	})
+	abortReason := dec.abortedReason
+	if abortReason == "" {
+		abortReason = "aborted_mid_speculation_screen_changed"
+	}
+	for _, spec := range dec.speculativeCalls {
+		switch {
+		case dec.executedActions >= spec.endIdx:
+			responses = append(responses, LiveToolResponse{
+				ID:   spec.call.ID,
+				Name: spec.call.Name,
+				Response: map[string]any{
+					"ok":          true,
+					"speculative": true,
+				},
+			})
+		case dec.executedActions > spec.startIdx:
+			responses = append(responses, LiveToolResponse{
+				ID:   spec.call.ID,
+				Name: spec.call.Name,
+				Response: map[string]any{
+					"ok":             false,
+					"executed_count": dec.executedActions - spec.startIdx,
+					"aborted_reason": abortReason,
+				},
+			})
+		default:
+			responses = append(responses, skippedToolResponse(spec.call, abortReason))
+		}
+	}
+	for _, extra := range extras {
+		responses = append(responses, fencedToolResponse(extra))
+	}
+
+	sendErr := sess.SendToolResponses(ctx, responses)
+
+	var errEv *OrchestratorEvent
+	if sendErr != nil {
+		o.mu.Lock()
+		if !o.closed && o.sessionGen == sessGen {
+			if o.hasActiveTask && !(dec.kind == toolKindDone && nextState == StateIdle) && dec.kind != toolKindAskUser && o.reconnectAttempts < maxAutoReconnects {
+				o.reconnectAttempts++
+				if o.session == sess {
+					o.session = nil
+					o.sessionHasVideoFrame = false
+				}
+				o.state = StateThinking
+				o.mu.Unlock()
+				_ = sess.Close()
+				go o.recoverActiveSession()
+				return
+			}
+			ee := o.snapshotEventLocked("error")
+			ee.Message = sendErr.Error()
+			errEv = &ee
+		}
+		o.mu.Unlock()
+	}
+
 	if finalEv != nil {
 		o.deliverEvent(*finalEv)
 	}
@@ -1929,12 +2025,18 @@ func formatElementHighRiskReason(title, desc, role string) string {
 }
 
 func (o *Orchestrator) buildResponseMap(ctx context.Context, _ uint64, base map[string]any, status FrameStatus, includeAX bool) map[string]any {
-	out := make(map[string]any, len(base)+2)
+	out := make(map[string]any, len(base)+3)
 	for k, v := range base {
 		out[k] = v
 	}
 	if status != "" {
 		out["frame_status"] = string(status)
+	}
+	o.mu.Lock()
+	pinned := o.guard.PinnedGoal()
+	o.mu.Unlock()
+	if pinned != "" {
+		out["pinned_goal"] = pinned
 	}
 	if includeAX {
 		if axText := o.captureNormalizedAX(ctx); axText != "" {
@@ -1968,6 +2070,31 @@ func (o *Orchestrator) captureFrame(ctx context.Context, mode string, zoomBox *N
 	return frame, err
 }
 
+func (o *Orchestrator) getCachedAXSnapshot(ctx context.Context) AXSnapshot {
+	now := time.Now()
+	o.mu.Lock()
+	if snap, ok := o.axCache.Get(now, axCacheTTL); ok {
+		o.mu.Unlock()
+		return snap
+	}
+	o.mu.Unlock()
+
+	provider, ok := o.driver.(AXSnapshotProvider)
+	if !ok || provider == nil {
+		return AXSnapshot{}
+	}
+	axCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	snap, err := provider.CaptureAXSnapshot(axCtx)
+	cancel()
+	if err != nil {
+		return AXSnapshot{}
+	}
+	o.mu.Lock()
+	o.axCache.Set(snap, time.Now())
+	o.mu.Unlock()
+	return snap
+}
+
 func (o *Orchestrator) captureNormalizedAX(ctx context.Context) string {
 	provider, ok := o.driver.(AXSnapshotProvider)
 	if !ok || provider == nil {
@@ -1980,6 +2107,7 @@ func (o *Orchestrator) captureNormalizedAX(ctx context.Context) string {
 		return ""
 	}
 	o.mu.Lock()
+	o.axCache.Set(snap, time.Now())
 	sw, sh := o.screenW, o.screenH
 	o.mu.Unlock()
 	return FormatNormalizedAXSnapshot(snap, sw, sh, maxAXSnapshotItems)
@@ -2065,13 +2193,67 @@ func (o *Orchestrator) recoverActiveSession() {
 	if len(jpeg) > 0 {
 		o.recordSentFrameLocked(jpeg)
 	}
-	taskSnap := o.activeTask
+	taskSnap := o.guard.PinnedGoal()
 	o.mu.Unlock()
 
 	payload := formatInstructionPayload("Session reconnected. Continue from current screen: "+taskSnap, axText)
 	if sendErr := sess.SendInitialTurn(ctx, jpeg, payload); sendErr != nil {
 		o.emitError(sendErr.Error())
 	}
+}
+
+func (o *Orchestrator) nudgeContinuation(sess LiveSession, sessGen uint64, goal string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	frame, _ := o.captureFrame(ctx, "latest", nil)
+	jpeg := latestFrameBytes(frame)
+
+	o.mu.Lock()
+	if o.closed || o.sessionGen != sessGen || o.session != sess || !o.hasActiveTask || o.state != StateThinking {
+		o.mu.Unlock()
+		return
+	}
+	if len(jpeg) > 0 {
+		o.recordSentFrameLocked(jpeg)
+	}
+	o.mu.Unlock()
+
+	msg := fmt.Sprintf("[TASK CONTINUATION]\nActive goal: %s\nInspect the current screen and execute the next required UI action tool call, or call done/ask_user if finished or blocked.", goal)
+	if err := sess.SendInitialTurn(ctx, jpeg, msg); err != nil {
+		o.emitError(err.Error())
+	}
+}
+
+func mergeSpeculativeToolCalls(primary *decodedTool, extras []LiveToolCall, screenW, screenH int) []LiveToolCall {
+	if primary == nil || len(extras) == 0 || (primary.kind != toolKindActions && primary.kind != toolKindBatch) {
+		return extras
+	}
+	consumed := 0
+	for _, extra := range extras {
+		extraDec, err := decodeToolCall(extra, screenW, screenH)
+		if err != nil || (extraDec.kind != toolKindActions && extraDec.kind != toolKindBatch) || len(extraDec.actions) == 0 {
+			break
+		}
+		startIdx := len(primary.actions)
+		primary.actions = append(primary.actions, extraDec.actions...)
+		endIdx := len(primary.actions)
+		primary.speculativeCalls = append(primary.speculativeCalls, speculativeCallRange{
+			call:     extra,
+			startIdx: startIdx,
+			endIdx:   endIdx,
+		})
+		consumed++
+	}
+	if consumed == 0 {
+		return extras
+	}
+	if primary.abortDiffThreshold <= 0 {
+		primary.abortDiffThreshold = DefaultBatchAbortDiffThreshold
+	}
+	primary.actionLine = fmt.Sprintf("batch(%d): %s", len(primary.actions), formatActionLines(primary.actions))
+	primary.cursorX, primary.cursorY, primary.hasCursor = lastCursorFromActions(primary.actions)
+	return extras[consumed:]
 }
 
 func (o *Orchestrator) snapshotEventLocked(eventType string) OrchestratorEvent {
@@ -2084,7 +2266,7 @@ func (o *Orchestrator) snapshotEventLocked(eventType string) OrchestratorEvent {
 		FrameEpoch:    o.frameEpoch,
 		Turn:          o.turn,
 		HasActiveTask: o.hasActiveTask,
-		ActiveTask:    o.activeTask,
+		ActiveTask:    o.guard.Goal(),
 	}
 }
 

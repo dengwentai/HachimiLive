@@ -337,11 +337,28 @@ func collectResponseJPEGs(responses []core.LiveToolResponse) [][]byte {
 }
 
 func formatScreenUpdateTrigger(responses []core.LiveToolResponse) string {
+	var pinnedGoal string
+	for _, r := range responses {
+		if r.Response == nil {
+			continue
+		}
+		if pg, ok := r.Response["pinned_goal"].(string); ok && strings.TrimSpace(pg) != "" {
+			pinnedGoal = strings.TrimSpace(pg)
+			break
+		}
+	}
+	prefix := ""
+	if pinnedGoal != "" {
+		prefix = "Active goal: " + pinnedGoal + "\n"
+	}
 	for _, r := range responses {
 		if r.Response == nil {
 			continue
 		}
 		var hints []string
+		if hold, ok := r.Response["hold_done"].(bool); ok && hold {
+			hints = append(hints, "done_held_verify_screen")
+		}
 		if fs, ok := r.Response["frame_status"].(string); ok && fs != "" {
 			hints = append(hints, "frame_status="+fs)
 		}
@@ -365,11 +382,11 @@ func formatScreenUpdateTrigger(responses []core.LiveToolResponse) string {
 			hints = append(hints, "error="+errMsg)
 		}
 		if len(hints) > 0 {
-			return fmt.Sprintf("Updated screen after %s (%s). Inspect this frame and decide the next action.", r.Name, strings.Join(hints, ", "))
+			return fmt.Sprintf("%sUpdated screen after %s (%s). Inspect this frame and decide the next action.", prefix, r.Name, strings.Join(hints, ", "))
 		}
-		return fmt.Sprintf("Updated screen after %s. Inspect this frame and decide the next action.", r.Name)
+		return fmt.Sprintf("%sUpdated screen after %s. Inspect this frame and decide the next action.", prefix, r.Name)
 	}
-	return "Updated screen frame. Inspect and continue."
+	return prefix + "Updated screen frame. Inspect and continue."
 }
 
 func buildToolResponseMessage(responses []core.LiveToolResponse, nonBlocking bool) wireClientMessage {
