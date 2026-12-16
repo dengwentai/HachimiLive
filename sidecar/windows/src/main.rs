@@ -6,7 +6,9 @@ mod executor;
 mod windows;
 mod wire;
 
-use capture::{crop_and_zoom_2x, encode_bgra_jpeg, FrameStream, AGENT_JPEG_QUALITY};
+use capture::{
+    crop_and_zoom_2x, encode_agent_frame_jpeg, encode_bgra_jpeg, FrameStream, AGENT_JPEG_QUALITY,
+};
 use classifier::FrameStatus;
 use display::{
     detach_vdd_if_managed, discover_target_display, enable_per_monitor_dpi_v2, DisplayTarget,
@@ -346,12 +348,7 @@ impl SidecarServer {
                     }
                 }
 
-                match encode_bgra_jpeg(
-                    &frame.payload.bgra,
-                    frame.payload.width,
-                    frame.payload.height,
-                    AGENT_JPEG_QUALITY,
-                ) {
+                match encode_agent_frame_jpeg(&frame.payload) {
                     Ok(jpeg) => {
                         self.executor.record_observed_frame(frame.clone());
                         let res = CaptureResult {

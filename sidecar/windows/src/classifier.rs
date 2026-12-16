@@ -9,6 +9,7 @@ pub const STABLE_THRESHOLD: f64 = 0.0005;
 pub const ACTIVE_THRESHOLD: f64 = 0.0015;
 pub const TRANSIENT_THRESHOLD: f64 = 0.005;
 pub const STABLE_FRAME_COUNT: usize = 3;
+pub const EARLY_SETTLE_STABLE_FRAMES: usize = 2;
 pub const DYNAMIC_LOOKBACK_MS: i64 = 400;
 
 pub const RING_MAX_CAPACITY: usize = 60;
@@ -205,7 +206,7 @@ pub fn detect_periodic_noise_mask<T>(frames: &[RingFrame<T>]) -> [bool; GRID_CEL
 }
 
 pub fn should_settle_early<T>(baseline: &RingFrame<T>, window: &[RingFrame<T>]) -> bool {
-    if window.len() < STABLE_FRAME_COUNT + 1 {
+    if window.len() < EARLY_SETTLE_STABLE_FRAMES + 1 {
         return false;
     }
     let mask = detect_periodic_noise_mask(window);
@@ -216,7 +217,7 @@ pub fn should_settle_early<T>(baseline: &RingFrame<T>, window: &[RingFrame<T>]) 
         return false;
     }
     let n = window.len();
-    for i in (n - STABLE_FRAME_COUNT)..n {
+    for i in (n - EARLY_SETTLE_STABLE_FRAMES)..n {
         if diff_ratio_masked(&window[i - 1].grid, &window[i].grid, Some(&mask)) >= STABLE_THRESHOLD
         {
             return false;
@@ -475,6 +476,23 @@ mod tests {
         assert_eq!(res.status, FrameStatus::Static);
         assert_eq!(res.selected.len(), 1);
         assert_eq!(res.selected[0].seq, 5);
+    }
+
+    #[test]
+    fn settles_early_after_two_stable_frames() {
+        let base = solid_frame(1, 1000, 100);
+        let one_stable = vec![
+            solid_frame(2, 1030, 180),
+            solid_frame(3, 1060, 180),
+        ];
+        assert!(!should_settle_early(&base, &one_stable));
+
+        let two_stable = vec![
+            solid_frame(2, 1030, 180),
+            solid_frame(3, 1060, 180),
+            solid_frame(4, 1090, 180),
+        ];
+        assert!(should_settle_early(&base, &two_stable));
     }
 
     #[test]

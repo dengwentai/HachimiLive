@@ -1,5 +1,5 @@
 use crate::ax::capture_uia_snapshot;
-use crate::capture::{encode_bgra_jpeg, now_ms, CapturedFrame, FrameStream, AGENT_JPEG_QUALITY};
+use crate::capture::{encode_agent_frame_jpeg, now_ms, CapturedFrame, FrameStream};
 use crate::classifier::{
     classify, diff_ratio, is_actively_moving, is_wait_settled, should_settle_early, RingFrame,
 };
@@ -383,12 +383,7 @@ impl HybridExecutor {
             if let Ok(mut guard) = self.pending_stream_baseline.lock() {
                 *guard = None;
             }
-            let jpeg = encode_bgra_jpeg(
-                &baseline.payload.bgra,
-                baseline.payload.width,
-                baseline.payload.height,
-                AGENT_JPEG_QUALITY,
-            )?;
+            let jpeg = encode_agent_frame_jpeg(&baseline.payload)?;
             let frame = CaptureResult {
                 seq: baseline.seq,
                 width: baseline.width,
@@ -609,9 +604,8 @@ impl HybridExecutor {
                 }
             }
         } else {
-            // Settle capture window: slice strictly post-action (settle_start_ms) to avoid mid-action TRANSIENT false positives.
             let settle_start_ms = now_ms();
-            let base_deadline = settle_start_ms + 220;
+            let base_deadline = settle_start_ms + 130;
             let mut settled_early = false;
             while now_ms() < base_deadline && !self.is_cancelled() {
                 self.frame_stream.record_heartbeat_if_idle();
@@ -620,7 +614,7 @@ impl HybridExecutor {
                     settled_early = true;
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(15));
             }
             self.frame_stream.record_heartbeat_if_idle();
             window = self.frame_stream.frames_since(settle_start_ms);
@@ -673,12 +667,7 @@ impl HybridExecutor {
         let mut last_h = baseline.height;
 
         for f in &cls.selected {
-            let jpeg = encode_bgra_jpeg(
-                &f.payload.bgra,
-                f.payload.width,
-                f.payload.height,
-                AGENT_JPEG_QUALITY,
-            )?;
+            let jpeg = encode_agent_frame_jpeg(&f.payload)?;
             jpegs.push(jpeg);
             timestamps.push(f.timestamp_ms);
             last_seq = f.seq;

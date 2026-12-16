@@ -28,11 +28,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 pub const PREVIEW_JPEG_QUALITY: u8 = 92;
-pub const AGENT_JPEG_QUALITY: u8 = 68;
+pub const AGENT_JPEG_QUALITY: u8 = 70;
 pub const PREVIEW_MIN_INTERVAL_MS: i64 = 25;
 pub const WATCH_MIN_INTERVAL_MS: i64 = 1_000;
 pub const MAX_PREVIEW_WIDTH: usize = 2560;
 pub const MAX_PREVIEW_HEIGHT: usize = 1600;
+pub const MAX_AGENT_WIDTH: usize = 1280;
+pub const MAX_AGENT_HEIGHT: usize = 720;
 pub const MAX_ZOOM_WIDTH: usize = 2560;
 pub const MAX_ZOOM_HEIGHT: usize = 1600;
 
@@ -427,12 +429,7 @@ fn maybe_emit_watch(
     if last_watch_grid.is_some() && ratio < ACTIVE_THRESHOLD {
         return;
     }
-    if let Ok(jpeg) = encode_bgra_jpeg(
-        &rf.payload.bgra,
-        rf.payload.width,
-        rf.payload.height,
-        AGENT_JPEG_QUALITY,
-    ) {
+    if let Ok(jpeg) = encode_agent_frame_jpeg(&rf.payload) {
         *last_watch_ms = now;
         *last_watch_grid = Some(rf.grid);
         cb(jpeg, rf.width, rf.height, rf.seq, ratio);
@@ -746,6 +743,18 @@ pub fn encode_bgra_jpeg(
     Ok(out)
 }
 
+pub fn encode_agent_frame_jpeg(frame: &CapturedFrame) -> Result<Vec<u8>, String> {
+    if frame.width <= MAX_AGENT_WIDTH && frame.height <= MAX_AGENT_HEIGHT {
+        return encode_bgra_jpeg(&frame.bgra, frame.width, frame.height, AGENT_JPEG_QUALITY);
+    }
+    let scale = (MAX_AGENT_WIDTH as f64 / frame.width.max(1) as f64)
+        .min(MAX_AGENT_HEIGHT as f64 / frame.height.max(1) as f64);
+    let dst_w = ((frame.width as f64 * scale).round() as usize).clamp(1, MAX_AGENT_WIDTH);
+    let dst_h = ((frame.height as f64 * scale).round() as usize).clamp(1, MAX_AGENT_HEIGHT);
+    let scaled = scale_if_needed(frame.clone(), dst_w, dst_h);
+    encode_bgra_jpeg(&scaled.bgra, scaled.width, scaled.height, AGENT_JPEG_QUALITY)
+}
+
 pub fn crop_and_zoom_2x(
     frame: &CapturedFrame,
     box_rect: ZoomBox,
@@ -819,6 +828,46 @@ pub fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
+    fn jpeg_dimensions(data: &[u8]) -> Option<(u16, u16)> {
+        if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 {
+            return None;
+        }
+        let mut i = 2;
+        while i + 1 < data.len() {
+            while i < data.len() && data[i] != 0xff {
+                i += 1;
+            }
+            while i < data.len() && data[i] == 0xff {
+                i += 1;
+            }
+            if i >= data.len() {
+                break;
+            }
+            let marker = data[i];
+            i += 1;
+            if marker == 0xd9 || marker == 0xda {
+                break;
+            }
+            if matches!(marker, 0x01 | 0xd0..=0xd8) {
+                continue;
+            }
+            if i + 2 > data.len() {
+                break;
+            }
+            let len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            if matches!(marker, 0xc0..=0xc2) && i + 7 <= data.len() {
+                let height = u16::from_be_bytes([data[i + 3], data[i + 4]]);
+                let width = u16::from_be_bytes([data[i + 5], data[i + 6]]);
+                return Some((width, height));
+            }
+            if len < 2 || i + len > data.len() {
+                break;
+            }
+            i += len;
+        }
+        None
+    }
+
     #[test]
     fn encodes_jpeg_and_zooms_2x() {
         let w = 64usize;
@@ -850,5 +899,52 @@ mod tests {
         let scaled = scale_if_needed(frame, 32, 20);
         assert_eq!((scaled.width, scaled.height), (32, 20));
         assert_eq!(scaled.bgra[0], 128);
+    }
+
+    #[test]
+    fn watch_frame_caps_agent_jpeg_to_720p() {
+        let w = 1920usize;
+        let h = 1080usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                bgra[idx] = (x % 256) as u8;
+                bgra[idx + 1] = (y % 256) as u8;
+                bgra[idx + 2] = ((x + y) % 256) as u8;
+                bgra[idx + 3] = 255;
+            }
+        }
+        let grid = downsample_bgra(&bgra, w, h, w * 4);
+        let rf = RingFrame {
+            seq: 1,
+            timestamp_ms: now_ms(),
+            width: w as i32,
+            height: h as i32,
+            grid,
+            payload: CapturedFrame {
+                width: w,
+                height: h,
+                bgra: Arc::new(bgra),
+            },
+        };
+
+        let captured = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let sink = Arc::clone(&captured);
+        let cb: Option<WatchCallback> = Some(Arc::new(move |jpeg, _w, _h, _seq, _ratio| {
+            *sink.lock().unwrap() = Some(jpeg);
+        }));
+        let mut last_watch_ms = 0i64;
+        let mut last_watch_grid = None;
+        maybe_emit_watch(&cb, &rf, &mut last_watch_ms, &mut last_watch_grid);
+
+        let jpeg = captured
+            .lock()
+            .unwrap()
+            .take()
+            .expect("watch callback emitted frame");
+        assert!(jpeg.len() > 2 && jpeg[0] == 0xff && jpeg[1] == 0xd8);
+        let (width, height) = jpeg_dimensions(&jpeg).expect("parse JPEG SOF dimensions");
+        assert_eq!((width, height), (1280, 720));
     }
 }
