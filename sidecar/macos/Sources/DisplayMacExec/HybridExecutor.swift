@@ -58,12 +58,14 @@ public final class HybridExecutor: @unchecked Sendable {
     private var virtualDisplayID: CGDirectDisplayID = 0
     private var isVirtualDisplayActive = false
     private var syntheticInjectionDepth = 0
+    private var syntheticSuppressionUntilMs: Int64 = 0
     private var activeChunkID: UInt64?
     private var cancelledChunkIDs = Set<UInt64>()
     private var cancelled = false
     private var cancelReason: String?
     private var interruptEmitted = false
     private var lastHumanEventMs: Int64 = 0
+    private var lastHumanFocusActionMs: Int64 = 0
     private var onHumanInterrupt: HumanInterruptHandler?
     private var onPortalCursor: PortalCursorHandler?
     private var savedHumanDragCursor: CGPoint?
@@ -688,10 +690,14 @@ public final class HybridExecutor: @unchecked Sendable {
         let usedCursorCG = deferRestoreForHover
         let hadPendingRestore = (!params.skipSettle && savedFrontPID != nil && savedFrontPID != currentFrontPID)
         if (usedForegroundCG || hadPendingRestore) && !deferRestoreForHover && !keepForegroundForMenu {
-            let humanMovedDuringChunk = lock.withLock { lastHumanEventMs >= chunkStartMs }
+            let (_, lastFocusMs) = lock.withLock { (lastHumanEventMs, lastHumanFocusActionMs) }
+            let restoreFront = HumanInputPolicy.shouldRestoreForeground(
+                chunkStartMs: chunkStartMs,
+                lastHumanFocusActionMs: lastFocusMs
+            )
             await restoreForegroundState(
                 cursor: nil,
-                frontPID: humanMovedDuringChunk ? nil : savedFrontPID,
+                frontPID: restoreFront ? savedFrontPID : nil,
                 waitForFocusSettle: true
             )
         }
@@ -757,10 +763,18 @@ public final class HybridExecutor: @unchecked Sendable {
                     finalWindow = [fallback]
                 } catch {
                     if usedCursorCG {
-                        let humanMovedDuringChunk = lock.withLock { lastHumanEventMs >= chunkStartMs }
+                        let (lastEventMs, lastFocusMs) = lock.withLock { (lastHumanEventMs, lastHumanFocusActionMs) }
+                        let restoreCursor = HumanInputPolicy.shouldRestoreCursor(
+                            chunkStartMs: chunkStartMs,
+                            lastHumanEventMs: lastEventMs
+                        )
+                        let restoreFront = HumanInputPolicy.shouldRestoreForeground(
+                            chunkStartMs: chunkStartMs,
+                            lastHumanFocusActionMs: lastFocusMs
+                        )
                         await restoreForegroundState(
-                            cursor: humanMovedDuringChunk ? nil : savedChunkCursor,
-                            frontPID: (humanMovedDuringChunk || keepForegroundForMenu) ? nil : savedFrontPID,
+                            cursor: restoreCursor ? savedChunkCursor : nil,
+                            frontPID: (restoreFront && !keepForegroundForMenu) ? savedFrontPID : nil,
                             drainUsec: 0
                         )
                     }
@@ -770,10 +784,18 @@ public final class HybridExecutor: @unchecked Sendable {
         }
 
         if usedCursorCG {
-            let humanMovedDuringChunk = lock.withLock { lastHumanEventMs >= chunkStartMs }
+            let (lastEventMs, lastFocusMs) = lock.withLock { (lastHumanEventMs, lastHumanFocusActionMs) }
+            let restoreCursor = HumanInputPolicy.shouldRestoreCursor(
+                chunkStartMs: chunkStartMs,
+                lastHumanEventMs: lastEventMs
+            )
+            let restoreFront = HumanInputPolicy.shouldRestoreForeground(
+                chunkStartMs: chunkStartMs,
+                lastHumanFocusActionMs: lastFocusMs
+            )
             await restoreForegroundState(
-                cursor: humanMovedDuringChunk ? nil : savedChunkCursor,
-                frontPID: (humanMovedDuringChunk || keepForegroundForMenu) ? nil : savedFrontPID,
+                cursor: restoreCursor ? savedChunkCursor : nil,
+                frontPID: (restoreFront && !keepForegroundForMenu) ? savedFrontPID : nil,
                 drainUsec: 0
             )
         }
@@ -832,6 +854,13 @@ public final class HybridExecutor: @unchecked Sendable {
         }
 
         let now = FrameStream.nowMs()
+        let isFocusAction: Bool
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown:
+            isFocusAction = true
+        default:
+            isFocusAction = false
+        }
         let tapState: (
             active: Bool,
             displayID: CGDirectDisplayID,
@@ -840,14 +869,24 @@ public final class HybridExecutor: @unchecked Sendable {
             isVirtual: Bool,
             isInjecting: Bool
         ) = lock.withLock {
-            lastHumanEventMs = now
+            let isSynthetic = HumanInputPolicy.isSyntheticSuppressed(
+                depth: syntheticInjectionDepth,
+                nowMs: now,
+                suppressionUntilMs: syntheticSuppressionUntilMs
+            )
+            if !isSynthetic {
+                lastHumanEventMs = now
+                if isFocusAction {
+                    lastHumanFocusActionMs = now
+                }
+            }
             return (
                 portalActive,
                 portalDisplayID,
                 portalHostRect,
                 virtualDisplayID,
                 isVirtualDisplayActive,
-                syntheticInjectionDepth > 0
+                isSynthetic
             )
         }
 
@@ -1874,7 +1913,14 @@ public final class HybridExecutor: @unchecked Sendable {
     }
 
     private func endSyntheticInjection() {
-        lock.withLock { syntheticInjectionDepth = max(0, syntheticInjectionDepth - 1) }
+        lock.withLock {
+            if syntheticInjectionDepth > 0 {
+                syntheticInjectionDepth -= 1
+            }
+            if syntheticInjectionDepth == 0 {
+                syntheticSuppressionUntilMs = FrameStream.nowMs() + HumanInputPolicy.postWarpSuppressionMs
+            }
+        }
     }
 
     private func isPointerMoveOrDrag(_ type: CGEventType) -> Bool {
@@ -1928,6 +1974,8 @@ public final class HybridExecutor: @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(max(1, Int(drainUsec / 1_000))))
         }
         if let cursor {
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
             CGWarpMouseCursorPosition(sanitizePhysicalCursor(cursor))
             CGAssociateMouseAndMouseCursorPosition(1)
         }
@@ -1937,6 +1985,7 @@ public final class HybridExecutor: @unchecked Sendable {
             }
             if !alreadyFront {
                 _ = await ensureAppFrontmost(pid: prevPID, preferAX: true)
+                windowManager.raiseFrontWindow(pid: prevPID)
                 if waitForFocusSettle {
                     try? await Task.sleep(for: .milliseconds(25))
                 }

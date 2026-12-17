@@ -834,4 +834,24 @@ struct FrameClassifierTests {
             #expect(result.selectedFrames.count == tc.expected_frame_count, "Case \(tc.name) frame count mismatch")
         }
     }
+
+    @Test("HumanInputPolicy suppresses synthetic/post-warp events and separates passive motion from focus actions")
+    func humanInputPolicyForegroundAndCursorRestore() {
+        #expect(HumanInputPolicy.isSyntheticSuppressed(depth: 1, nowMs: 1_000, suppressionUntilMs: 0))
+        #expect(HumanInputPolicy.isSyntheticSuppressed(depth: 0, nowMs: 1_020, suppressionUntilMs: 1_045))
+        #expect(!HumanInputPolicy.isSyntheticSuppressed(depth: 0, nowMs: 1_045, suppressionUntilMs: 1_045))
+        #expect(!HumanInputPolicy.isSyntheticSuppressed(depth: 0, nowMs: 1_046, suppressionUntilMs: 1_045))
+        #expect(!HumanInputPolicy.isSyntheticSuppressed(depth: 0, nowMs: 0, suppressionUntilMs: 0))
+
+        let chunkStartMs: Int64 = 2_000
+
+        #expect(HumanInputPolicy.shouldRestoreCursor(chunkStartMs: chunkStartMs, lastHumanEventMs: 1_950))
+        #expect(HumanInputPolicy.shouldRestoreForeground(chunkStartMs: chunkStartMs, lastHumanFocusActionMs: 1_950))
+
+        #expect(!HumanInputPolicy.shouldRestoreCursor(chunkStartMs: chunkStartMs, lastHumanEventMs: 2_010))
+        #expect(HumanInputPolicy.shouldRestoreForeground(chunkStartMs: chunkStartMs, lastHumanFocusActionMs: 1_950))
+
+        #expect(!HumanInputPolicy.shouldRestoreForeground(chunkStartMs: chunkStartMs, lastHumanFocusActionMs: 2_000))
+        #expect(!HumanInputPolicy.shouldRestoreForeground(chunkStartMs: chunkStartMs, lastHumanFocusActionMs: 2_025))
+    }
 }

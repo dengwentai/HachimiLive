@@ -1687,3 +1687,29 @@ public enum VirtualDisplayGeometry {
         return bestPoint
     }
 }
+
+public enum HumanInputPolicy {
+    public static let postWarpSuppressionMs: Int64 = 45
+
+    public static func isSyntheticSuppressed(
+        depth: Int,
+        nowMs: Int64,
+        suppressionUntilMs: Int64
+    ) -> Bool {
+        depth > 0 || nowMs < suppressionUntilMs
+    }
+
+    public static func shouldRestoreCursor(
+        chunkStartMs: Int64,
+        lastHumanEventMs: Int64
+    ) -> Bool {
+        lastHumanEventMs < chunkStartMs
+    }
+
+    public static func shouldRestoreForeground(
+        chunkStartMs: Int64,
+        lastHumanFocusActionMs: Int64
+    ) -> Bool {
+        lastHumanFocusActionMs < chunkStartMs
+    }
+}

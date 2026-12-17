@@ -373,10 +373,7 @@ public final class WindowManager: @unchecked Sendable {
 
         defer {
             if restoreParentFocus {
-                let pid = self.parentPID
-                DispatchQueue.main.async {
-                    _ = NSRunningApplication(processIdentifier: pid)?.activate()
-                }
+                self.raiseFrontWindow(pid: self.parentPID)
             }
         }
 
@@ -875,6 +872,34 @@ public final class WindowManager: @unchecked Sendable {
 
     public func raiseWindow(_ hit: WindowHit) {
         _ = focusWindow(hit)
+    }
+
+    public func raiseFrontWindow(pid: pid_t) {
+        let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+
+        if let win = resolveFrontAXWindow(appElement: appElement) {
+            _ = AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+        }
+    }
+
+    private func resolveFrontAXWindow(appElement: AXUIElement) -> AXUIElement? {
+        for attr in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, attr as CFString, &ref) == .success,
+               let obj = ref,
+               CFGetTypeID(obj) == AXUIElementGetTypeID() {
+                return unsafeDowncast(obj, to: AXUIElement.self)
+            }
+        }
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let windows = windowsRef as? [AXUIElement],
+           let first = windows.first {
+            return first
+        }
+        return nil
     }
 
     @discardableResult
