@@ -56,6 +56,8 @@ public final class HybridExecutor: @unchecked Sendable {
     private let parentPID: pid_t = getppid()
 
     private var virtualDisplayID: CGDirectDisplayID = 0
+    private var isVirtualDisplayActive = false
+    private var syntheticInjectionDepth = 0
     private var activeChunkID: UInt64?
     private var cancelledChunkIDs = Set<UInt64>()
     private var cancelled = false
@@ -87,9 +89,10 @@ public final class HybridExecutor: @unchecked Sendable {
         self.frameStream = frameStream
     }
 
-    public func setVirtualDisplayID(_ displayID: CGDirectDisplayID) {
+    public func setVirtualDisplayID(_ displayID: CGDirectDisplayID, isVirtual: Bool = true) {
         let shouldExitPortal = lock.withLock { () -> Bool in
             self.virtualDisplayID = displayID
+            self.isVirtualDisplayActive = isVirtual && displayID != 0
             return portalActive && (displayID == 0 || displayID != portalDisplayID)
         }
         if shouldExitPortal {
@@ -336,7 +339,7 @@ public final class HybridExecutor: @unchecked Sendable {
                 if AXUIElementCopyAttributeValue(el, kAXVerticalScrollBarAttribute as CFString, &sbRef) == .success,
                    let ref = sbRef,
                    CFGetTypeID(ref) == AXUIElementGetTypeID() {
-                    let sb = unsafeBitCast(ref, to: AXUIElement.self)
+                    let sb = unsafeDowncast(ref, to: AXUIElement.self)
                     if let pos = axDoubleAttribute(sb, kAXValueAttribute), pos < 0.98 {
                         moreBelow = true
                     }
@@ -345,7 +348,7 @@ public final class HybridExecutor: @unchecked Sendable {
                 if AXUIElementCopyAttributeValue(el, kAXHorizontalScrollBarAttribute as CFString, &sbRef) == .success,
                    let ref = sbRef,
                    CFGetTypeID(ref) == AXUIElementGetTypeID() {
-                    let sb = unsafeBitCast(ref, to: AXUIElement.self)
+                    let sb = unsafeDowncast(ref, to: AXUIElement.self)
                     if let pos = axDoubleAttribute(sb, kAXValueAttribute), pos < 0.98 {
                         moreRight = true
                     }
@@ -418,8 +421,8 @@ public final class HybridExecutor: @unchecked Sendable {
         }
         var pt = CGPoint.zero
         var sz = CGSize.zero
-        guard AXValueGetValue(unsafeBitCast(posVal, to: AXValue.self), .cgPoint, &pt),
-              AXValueGetValue(unsafeBitCast(sizeVal, to: AXValue.self), .cgSize, &sz) else {
+        guard AXValueGetValue(unsafeDowncast(posVal, to: AXValue.self), .cgPoint, &pt),
+              AXValueGetValue(unsafeDowncast(sizeVal, to: AXValue.self), .cgSize, &sz) else {
             return nil
         }
         return CGRect(origin: pt, size: sz)
@@ -494,7 +497,7 @@ public final class HybridExecutor: @unchecked Sendable {
             }
             let latest = frameStream.latestFrame()
             var encodedFrames: [Data] = []
-            if let latest, let jpeg = FrameStream.encodeJPEG(latest.payload.cgImage, quality: 0.55) {
+            if let latest, let jpeg = FrameStream.encodeAgentJPEG(latest.payload.cgImage) {
                 encodedFrames.append(jpeg)
             }
             let result = ExecuteChunkResult(
@@ -702,14 +705,14 @@ public final class HybridExecutor: @unchecked Sendable {
             }
         } else {
             let settleStartMs = FrameStream.nowMs()
-            let baseDeadlineMs = settleStartMs + 220
+            let baseDeadlineMs = settleStartMs + 130
             var settledEarly = false
 
             while FrameStream.nowMs() < baseDeadlineMs {
                 if currentCancelReason() != nil {
                     break
                 }
-                try? await Task.sleep(for: .milliseconds(20))
+                try? await Task.sleep(for: .milliseconds(15))
                 frameStream.recordHeartbeatIfIdle()
                 let window = frameStream.frames(sinceMs: settleStartMs)
                 if classifier.shouldSettleEarly(baseline: baseline, window: window) {
@@ -779,7 +782,7 @@ public final class HybridExecutor: @unchecked Sendable {
         var encodedFrames: [Data] = []
         encodedFrames.reserveCapacity(classified.selectedFrames.count)
         for frame in classified.selectedFrames {
-            if let jpeg = FrameStream.encodeJPEG(frame.payload.cgImage, quality: 0.55) {
+            if let jpeg = FrameStream.encodeAgentJPEG(frame.payload.cgImage) {
                 encodedFrames.append(jpeg)
             }
         }
@@ -829,28 +832,52 @@ public final class HybridExecutor: @unchecked Sendable {
         }
 
         let now = FrameStream.nowMs()
-        let portalState: (active: Bool, displayID: CGDirectDisplayID, hostRect: CGRect) = lock.withLock {
+        let tapState: (
+            active: Bool,
+            displayID: CGDirectDisplayID,
+            hostRect: CGRect,
+            virtualID: CGDirectDisplayID,
+            isVirtual: Bool,
+            isInjecting: Bool
+        ) = lock.withLock {
             lastHumanEventMs = now
-            return (portalActive, portalDisplayID, portalHostRect)
+            return (
+                portalActive,
+                portalDisplayID,
+                portalHostRect,
+                virtualDisplayID,
+                isVirtualDisplayActive,
+                syntheticInjectionDepth > 0
+            )
         }
 
         if type == .flagsChanged {
             return
         }
 
-        guard portalState.active, portalState.displayID != 0 else { return }
+        if !tapState.active {
+            if !tapState.isInjecting,
+               tapState.isVirtual,
+               isPointerMoveOrDrag(type),
+               let clamped = clampedPhysicalPointIfOnVirtual(event.location, virtualDisplayID: tapState.virtualID) {
+                CGWarpMouseCursorPosition(clamped)
+            }
+            return
+        }
+
+        guard tapState.displayID != 0 else { return }
 
         if type == .keyDown {
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             if keyCode == 0x35 && event.flags.contains([.maskControl, .maskAlternate]) {
                 let exitPt = CGPoint(
-                    x: portalState.hostRect.midX,
-                    y: portalState.hostRect.minY - 24.0
+                    x: tapState.hostRect.midX,
+                    y: tapState.hostRect.minY - 24.0
                 )
                 performExitPortal(to: exitPt, activateParent: true)
                 return
             }
-            let vBounds = CGDisplayBounds(portalState.displayID)
+            let vBounds = CGDisplayBounds(tapState.displayID)
             let loc = event.location
             let relX = vBounds.isEmpty ? 0.0 : Double(max(0.0, min(vBounds.width, loc.x - vBounds.minX)))
             let relY = vBounds.isEmpty ? 0.0 : Double(max(0.0, min(vBounds.height, loc.y - vBounds.minY)))
@@ -864,7 +891,7 @@ public final class HybridExecutor: @unchecked Sendable {
         }
 
         if type == .scrollWheel {
-            let vBounds = CGDisplayBounds(portalState.displayID)
+            let vBounds = CGDisplayBounds(tapState.displayID)
             let loc = event.location
             let relX = vBounds.isEmpty ? 0.0 : Double(max(0.0, min(vBounds.width, loc.x - vBounds.minX)))
             let relY = vBounds.isEmpty ? 0.0 : Double(max(0.0, min(vBounds.height, loc.y - vBounds.minY)))
@@ -877,7 +904,7 @@ public final class HybridExecutor: @unchecked Sendable {
             return
         }
 
-        let vBounds = CGDisplayBounds(portalState.displayID)
+        let vBounds = CGDisplayBounds(tapState.displayID)
         guard !vBounds.isEmpty else { return }
         let loc = event.location
         let dx = event.getDoubleValueField(.mouseEventDeltaX)
@@ -1049,8 +1076,32 @@ public final class HybridExecutor: @unchecked Sendable {
     public func injectHumanInput(_ params: InjectInputParams, displayID: CGDirectDisplayID) async -> Bool {
         let kind = params.kind.lowercased()
         let pt = resolvePoint(nx: params.x ?? 0, ny: params.y ?? 0, displayID: displayID)
-        let isRight = (params.button?.lowercased() == "right")
-        let button: CGMouseButton = isRight ? .right : .left
+        let btnName = params.button?.lowercased() ?? "left"
+        let button: CGMouseButton
+        let downType: CGEventType
+        let upType: CGEventType
+        let dragType: CGEventType
+        let otherButtonNumber: Int64?
+        switch btnName {
+        case "right":
+            button = .right
+            downType = .rightMouseDown
+            upType = .rightMouseUp
+            dragType = .rightMouseDragged
+            otherButtonNumber = nil
+        case "middle":
+            button = .center
+            downType = .otherMouseDown
+            upType = .otherMouseUp
+            dragType = .otherMouseDragged
+            otherButtonNumber = 2
+        default:
+            button = .left
+            downType = .leftMouseDown
+            upType = .leftMouseUp
+            dragType = .leftMouseDragged
+            otherButtonNumber = nil
+        }
         let clickCount = max(1, min(3, params.clickCount ?? 1))
 
         switch kind {
@@ -1123,7 +1174,8 @@ public final class HybridExecutor: @unchecked Sendable {
             if await activateAppAt(point: pt) {
                 try? await Task.sleep(for: .milliseconds(12))
             }
-            let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
@@ -1132,19 +1184,22 @@ public final class HybridExecutor: @unchecked Sendable {
                 type: downType,
                 point: pt,
                 button: button,
-                clickState: Int64(clickCount)
+                clickState: Int64(clickCount),
+                buttonNumber: otherButtonNumber
             ) {
                 down.post(tap: .cghidEventTap)
             }
             return true
 
         case "mouse_up":
-            let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
             if let up = makeTaggedMouseEvent(
                 type: upType,
                 point: pt,
                 button: button,
-                clickState: Int64(clickCount)
+                clickState: Int64(clickCount),
+                buttonNumber: otherButtonNumber
             ) {
                 up.post(tap: .cghidEventTap)
             }
@@ -1159,8 +1214,14 @@ public final class HybridExecutor: @unchecked Sendable {
             return true
 
         case "mouse_drag":
-            let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
-            if let drag = makeTaggedMouseEvent(type: dragType, point: pt, button: button) {
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
+            if let drag = makeTaggedMouseEvent(
+                type: dragType,
+                point: pt,
+                button: button,
+                buttonNumber: otherButtonNumber
+            ) {
                 drag.post(tap: .cghidEventTap)
             }
             return true
@@ -1181,8 +1242,8 @@ public final class HybridExecutor: @unchecked Sendable {
             if await activateAppAt(point: pt) {
                 try? await Task.sleep(for: .milliseconds(12))
             }
-            let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
-            let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
@@ -1192,7 +1253,8 @@ public final class HybridExecutor: @unchecked Sendable {
                     type: downType,
                     point: pt,
                     button: button,
-                    clickState: Int64(clickIdx)
+                    clickState: Int64(clickIdx),
+                    buttonNumber: otherButtonNumber
                 ) {
                     down.post(tap: .cghidEventTap)
                 }
@@ -1201,7 +1263,8 @@ public final class HybridExecutor: @unchecked Sendable {
                     type: upType,
                     point: pt,
                     button: button,
-                    clickState: Int64(clickIdx)
+                    clickState: Int64(clickIdx),
+                    buttonNumber: otherButtonNumber
                 ) {
                     up.post(tap: .cghidEventTap)
                 }
@@ -1222,14 +1285,18 @@ public final class HybridExecutor: @unchecked Sendable {
             if await activateAppAt(point: pt) {
                 try? await Task.sleep(for: .milliseconds(12))
             }
-            let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
-            let dragType: CGEventType = isRight ? .rightMouseDragged : .leftMouseDragged
-            let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
             usleep(4_000)
-            if let down = makeTaggedMouseEvent(type: downType, point: pt, button: button) {
+            if let down = makeTaggedMouseEvent(
+                type: downType,
+                point: pt,
+                button: button,
+                buttonNumber: otherButtonNumber
+            ) {
                 down.post(tap: .cghidEventTap)
             }
             let steps = 8
@@ -1239,12 +1306,22 @@ public final class HybridExecutor: @unchecked Sendable {
                     x: pt.x + (end.x - pt.x) * frac,
                     y: pt.y + (end.y - pt.y) * frac
                 )
-                if let drag = makeTaggedMouseEvent(type: dragType, point: p, button: button) {
+                if let drag = makeTaggedMouseEvent(
+                    type: dragType,
+                    point: p,
+                    button: button,
+                    buttonNumber: otherButtonNumber
+                ) {
                     drag.post(tap: .cghidEventTap)
                 }
                 usleep(8_000)
             }
-            if let up = makeTaggedMouseEvent(type: upType, point: end, button: button) {
+            if let up = makeTaggedMouseEvent(
+                type: upType,
+                point: end,
+                button: button,
+                buttonNumber: otherButtonNumber
+            ) {
                 up.post(tap: .cghidEventTap)
             }
             await restoreForegroundState(cursor: savedCursor, frontPID: savedFrontPID, drainUsec: 20_000)
@@ -1264,6 +1341,8 @@ public final class HybridExecutor: @unchecked Sendable {
             let savedFrontPID: pid_t? = await MainActor.run {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier
             }
+            beginSyntheticInjection()
+            defer { endSyntheticInjection() }
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
@@ -1506,12 +1585,6 @@ public final class HybridExecutor: @unchecked Sendable {
     }
 
     private func activateVirtualAppIfNeeded(displayID: CGDirectDisplayID) async -> VirtualFocusStatus {
-        let isFinderFront = await MainActor.run {
-            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
-        }
-        if isFinderFront {
-            return .alreadyFront
-        }
         guard let win = windowManager.frontmostWindow(onDisplay: displayID) else {
             return .unavailable
         }
@@ -1543,10 +1616,9 @@ public final class HybridExecutor: @unchecked Sendable {
             guard let x = action.x, let y = action.y else { return nil }
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
-            if !onPopupMenu {
+            if !onPopupMenu && !hasSubsequentKeyboard {
                 if performAXClick(at: pt) { return SingleActionOutcome(layer: .ax) }
-                if !hasSubsequentKeyboard,
-                   await performBackgroundClick(at: pt, rightButton: false, clickCount: 1) {
+                if await performBackgroundClick(at: pt, rightButton: false, clickCount: 1) {
                     return SingleActionOutcome(layer: .bg)
                 }
             }
@@ -1584,7 +1656,7 @@ public final class HybridExecutor: @unchecked Sendable {
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
             if !onPopupMenu && !hasSubsequentKeyboard,
                await performBackgroundClick(at: pt, rightButton: true, clickCount: 1) {
-                return SingleActionOutcome(layer: .bg)
+                return SingleActionOutcome(layer: .bg, keepForeground: true)
             }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
@@ -1594,7 +1666,7 @@ public final class HybridExecutor: @unchecked Sendable {
                 }
             }
             performCGMouseClick(at: pt, rightButton: true, clickCount: 1)
-            return SingleActionOutcome(layer: .cg, keepForeground: hittingMenu)
+            return SingleActionOutcome(layer: .cg, keepForeground: true)
 
         case "hover":
             guard let x = action.x, let y = action.y else { return nil }
@@ -1790,9 +1862,60 @@ public final class HybridExecutor: @unchecked Sendable {
     }
 
     private func performCGHover(at pt: CGPoint) {
+        beginSyntheticInjection()
+        defer { endSyntheticInjection() }
         if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
             move.post(tap: .cghidEventTap)
         }
+    }
+
+    private func beginSyntheticInjection() {
+        lock.withLock { syntheticInjectionDepth += 1 }
+    }
+
+    private func endSyntheticInjection() {
+        lock.withLock { syntheticInjectionDepth = max(0, syntheticInjectionDepth - 1) }
+    }
+
+    private func isPointerMoveOrDrag(_ type: CGEventType) -> Bool {
+        switch type {
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func clampedPhysicalPointIfOnVirtual(
+        _ point: CGPoint,
+        virtualDisplayID: CGDirectDisplayID
+    ) -> CGPoint? {
+        guard virtualDisplayID != 0, virtualDisplayID != CGMainDisplayID() else {
+            return nil
+        }
+        let vBounds = CGDisplayBounds(virtualDisplayID)
+        guard !vBounds.isEmpty, vBounds.contains(point) else {
+            return nil
+        }
+        let physical = VirtualDisplayManager.physicalDisplayRects(excluding: virtualDisplayID)
+        guard !physical.isEmpty else {
+            return nil
+        }
+        let clamped = VirtualDisplayGeometry.clampToNearestPhysical(
+            x: Double(point.x),
+            y: Double(point.y),
+            physicalBounds: physical
+        )
+        return CGPoint(x: clamped.x, y: clamped.y)
+    }
+
+    private func sanitizePhysicalCursor(_ point: CGPoint) -> CGPoint {
+        let (vID, isVirtual) = lock.withLock { (virtualDisplayID, isVirtualDisplayActive) }
+        guard isVirtual,
+              let clamped = clampedPhysicalPointIfOnVirtual(point, virtualDisplayID: vID) else {
+            return point
+        }
+        return clamped
     }
 
     private func restoreForegroundState(
@@ -1805,7 +1928,7 @@ public final class HybridExecutor: @unchecked Sendable {
             try? await Task.sleep(for: .milliseconds(max(1, Int(drainUsec / 1_000))))
         }
         if let cursor {
-            CGWarpMouseCursorPosition(cursor)
+            CGWarpMouseCursorPosition(sanitizePhysicalCursor(cursor))
             CGAssociateMouseAndMouseCursorPosition(1)
         }
         if let prevPID = frontPID {
@@ -1825,7 +1948,8 @@ public final class HybridExecutor: @unchecked Sendable {
         type: CGEventType,
         point: CGPoint,
         button: CGMouseButton,
-        clickState: Int64 = 1
+        clickState: Int64 = 1,
+        buttonNumber: Int64? = nil
     ) -> CGEvent? {
         let source = CGEventSource(stateID: .privateState)
         guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
@@ -1833,6 +1957,9 @@ public final class HybridExecutor: @unchecked Sendable {
         }
         ev.flags = []
         ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+        if let buttonNumber {
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
+        }
         ev.setIntegerValueField(.eventSourceUserData, value: hachimiEventTag)
         return ev
     }
@@ -1857,12 +1984,14 @@ public final class HybridExecutor: @unchecked Sendable {
 
     private func withSavedCursor(drainUsec: useconds_t = 18_000, _ body: () -> Void) {
         let saved = CGEvent(source: nil)?.location
+        beginSyntheticInjection()
+        defer { endSyntheticInjection() }
         body()
         if drainUsec > 0 {
             usleep(drainUsec)
         }
         if let saved {
-            CGWarpMouseCursorPosition(saved)
+            CGWarpMouseCursorPosition(sanitizePhysicalCursor(saved))
             CGAssociateMouseAndMouseCursorPosition(1)
         }
     }
@@ -2141,9 +2270,9 @@ private let macKeyCodeTable: [String: CGKeyCode] = [
     "return": 0x24, "enter": 0x24,
     "tab": 0x30,
     "space": 0x31,
-    "backspace": 0x33, "delete": 0x33,
+    "backspace": 0x33,
     "escape": 0x35, "esc": 0x35,
-    "forwarddelete": 0x75, "del": 0x75,
+    "delete": 0x75, "forwarddelete": 0x75, "del": 0x75,
     "home": 0x73, "end": 0x77,
     "pageup": 0x74, "pagedown": 0x79,
     "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E,

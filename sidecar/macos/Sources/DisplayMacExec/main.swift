@@ -4,7 +4,7 @@ import CoreGraphics
 import Darwin
 import DisplayMacCore
 import Foundation
-@preconcurrency import ScreenCaptureKit
+import ScreenCaptureKit
 
 private func logErr(_ message: String) {
     let line = "[hachimi-display-mac] \(message)\n"
@@ -49,6 +49,19 @@ private final class SidecarServer: @unchecked Sendable {
             self?.emitEvent(
                 method: "preview_frame",
                 payload: PreviewFrameEvent(width: width, height: height, seq: seq),
+                frames: [jpeg]
+            )
+        }
+        frameStream.setWatchHandler { [weak self] jpeg, width, height, seq, diffRatio in
+            self?.emitEvent(
+                method: "watch_event",
+                payload: WatchFrameEvent(
+                    seq: seq,
+                    width: width,
+                    height: height,
+                    status: FrameStatus.static.rawValue,
+                    diffRatio: diffRatio
+                ),
                 frames: [jpeg]
             )
         }
@@ -182,7 +195,7 @@ private final class SidecarServer: @unchecked Sendable {
                 let info = await MainActor.run {
                     let result = displayManager.initialize(width: params.width, height: params.height)
                     if result.screenCaptureGranted {
-                        executor.setVirtualDisplayID(result.displayID)
+                        executor.setVirtualDisplayID(result.displayID, isVirtual: result.isVirtual)
                         executor.installEventTapOnMainRunLoop()
                     }
                     return result
@@ -207,7 +220,7 @@ private final class SidecarServer: @unchecked Sendable {
                     )
                 } catch {
                     executor.exitPortalIfActive()
-                    executor.setVirtualDisplayID(0)
+                    executor.setVirtualDisplayID(0, isVirtual: false)
                     displayManager.teardown()
                     if Self.isScreenCapturePermissionError(error) {
                         let res = InitDisplayResult(
@@ -405,7 +418,7 @@ private final class SidecarServer: @unchecked Sendable {
                     )
                     sendResponse(id: req.id, method: req.method, result: res, frames: [jpeg])
                 } else {
-                    guard let jpeg = FrameStream.encodeJPEG(frame.payload.cgImage, quality: 0.55) else {
+                    guard let jpeg = FrameStream.encodeAgentJPEG(frame.payload.cgImage) else {
                         sendError(id: req.id, method: req.method, message: "failed to encode JPEG frame")
                         return
                     }

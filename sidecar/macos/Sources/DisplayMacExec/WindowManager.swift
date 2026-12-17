@@ -868,7 +868,7 @@ public final class WindowManager: @unchecked Sendable {
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
            let ref = focusedRef,
            CFGetTypeID(ref) == AXUIElementGetTypeID() {
-            return (unsafeBitCast(ref, to: AXUIElement.self), hit.pid)
+            return (unsafeDowncast(ref, to: AXUIElement.self), hit.pid)
         }
         return nil
     }

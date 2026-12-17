@@ -138,7 +138,7 @@ public enum WireCodecError: Error, Sendable, Equatable {
 }
 
 public enum WireCodec {
-    public static let maxFrameBytes: UInt32 = 64 * 1024 * 1024
+    public static let maxFrameBytes: UInt32 = 32 * 1024 * 1024
 
     public static func encode(header: WireHeader, frames: [Data] = []) throws -> Data {
         var hdr = header
@@ -1009,6 +1009,30 @@ public struct PreviewFrameEvent: Codable, Sendable, Equatable {
     }
 }
 
+public struct WatchFrameEvent: Codable, Sendable, Equatable {
+    public let seq: UInt64
+    public let width: Int
+    public let height: Int
+    public let status: String
+    public let diffRatio: Double
+
+    public init(seq: UInt64, width: Int, height: Int, status: String, diffRatio: Double) {
+        self.seq = seq
+        self.width = width
+        self.height = height
+        self.status = status
+        self.diffRatio = diffRatio
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case seq
+        case width
+        case height
+        case status
+        case diffRatio = "diff_ratio"
+    }
+}
+
 public struct HumanInterruptEvent: Codable, Sendable, Equatable {
     public let reason: String
     public init(reason: String) { self.reason = reason }
@@ -1125,6 +1149,12 @@ public struct FrameStateClassifier: Sendable {
     public static let gridWidth = 64
     public static let gridHeight = 40
     public static let cellCount = gridWidth * gridHeight
+    public static let pixelDeltaThreshold = 12
+    public static let stableThreshold = 0.0005
+    public static let activeThreshold = 0.0015
+    public static let transientThreshold = 0.005
+    public static let stableFrameCount = 2
+    public static let dynamicLookbackMs: Int64 = 400
 
     public let pixelDeltaThreshold: Int
     public let stableThreshold: Double
@@ -1134,12 +1164,12 @@ public struct FrameStateClassifier: Sendable {
     public let dynamicLookbackMs: Int64
 
     public init(
-        pixelDeltaThreshold: Int = 12,
-        stableThreshold: Double = 0.0005,
-        activeThreshold: Double = 0.0015,
-        transientThreshold: Double = 0.005,
-        stableFrameCount: Int = 3,
-        dynamicLookbackMs: Int64 = 400
+        pixelDeltaThreshold: Int = FrameStateClassifier.pixelDeltaThreshold,
+        stableThreshold: Double = FrameStateClassifier.stableThreshold,
+        activeThreshold: Double = FrameStateClassifier.activeThreshold,
+        transientThreshold: Double = FrameStateClassifier.transientThreshold,
+        stableFrameCount: Int = FrameStateClassifier.stableFrameCount,
+        dynamicLookbackMs: Int64 = FrameStateClassifier.dynamicLookbackMs
     ) {
         self.pixelDeltaThreshold = pixelDeltaThreshold
         self.stableThreshold = stableThreshold
@@ -1175,7 +1205,12 @@ public struct FrameStateClassifier: Sendable {
         return grid
     }
 
-    public func diffRatio(_ a: [UInt8], _ b: [UInt8], maskedCells: Set<Int> = []) -> Double {
+    public static func diffRatio(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        maskedCells: Set<Int> = [],
+        pixelDeltaThreshold: Int = FrameStateClassifier.pixelDeltaThreshold
+    ) -> Double {
         let count = min(a.count, b.count)
         guard count > 0 else { return 0.0 }
         var changed = 0
@@ -1186,6 +1221,10 @@ public struct FrameStateClassifier: Sendable {
             }
         }
         return Double(changed) / Double(count)
+    }
+
+    public func diffRatio(_ a: [UInt8], _ b: [UInt8], maskedCells: Set<Int> = []) -> Double {
+        Self.diffRatio(a, b, maskedCells: maskedCells, pixelDeltaThreshold: pixelDeltaThreshold)
     }
 
     public func detectPeriodicNoiseMask<Payload: Sendable>(
@@ -1398,6 +1437,15 @@ public struct FrameStateClassifier: Sendable {
             )
         }
 
+        if finalDiff < activeThreshold {
+            return ClassificationResult(
+                status: .noChange,
+                selectedFrames: [latest],
+                diffRatio: finalDiff,
+                timestampsMs: [latest.timestampMs]
+            )
+        }
+
         return ClassificationResult(
             status: .static,
             selectedFrames: [latest],
@@ -1565,5 +1613,77 @@ public enum AXSnapshotFormatter {
 
         let trimmed = entries.prefix(maxItems).map { AXSnapshotItem(key: $0.key, line: $0.line) }
         return CaptureAXSnapshotResult(items: trimmed, moreBelow: moreBelow, moreRight: moreRight)
+    }
+}
+
+public struct DisplayRect: Sendable, Equatable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public var minX: Double { x }
+    public var minY: Double { y }
+    public var maxX: Double { x + max(0.0, width) }
+    public var maxY: Double { y + max(0.0, height) }
+
+    public func contains(x px: Double, y py: Double) -> Bool {
+        px >= minX && px < maxX && py >= minY && py < maxY
+    }
+
+    public func clampPoint(x px: Double, y py: Double) -> (x: Double, y: Double) {
+        let hiX = max(minX, maxX - 1.0)
+        let hiY = max(minY, maxY - 1.0)
+        return (min(max(px, minX), hiX), min(max(py, minY), hiY))
+    }
+}
+
+public enum VirtualDisplayGeometry {
+    public static func computeDiagonalParkingOrigin(physicalBounds: [DisplayRect]) -> (x: Int32, y: Int32) {
+        guard let first = physicalBounds.first else {
+            return (0, 0)
+        }
+        var maxRight = first.maxX
+        var maxBottom = first.maxY
+        for rect in physicalBounds.dropFirst() {
+            maxRight = max(maxRight, rect.maxX)
+            maxBottom = max(maxBottom, rect.maxY)
+        }
+        return (Int32(maxRight.rounded()), Int32(maxBottom.rounded()))
+    }
+
+    public static func clampToNearestPhysical(
+        x: Double,
+        y: Double,
+        physicalBounds: [DisplayRect]
+    ) -> (x: Double, y: Double) {
+        guard !physicalBounds.isEmpty else {
+            return (x, y)
+        }
+        for rect in physicalBounds where rect.contains(x: x, y: y) {
+            return (x, y)
+        }
+        var bestPoint = physicalBounds[0].clampPoint(x: x, y: y)
+        let dx0 = bestPoint.x - x
+        let dy0 = bestPoint.y - y
+        var bestDistSq = dx0 * dx0 + dy0 * dy0
+        for rect in physicalBounds.dropFirst() {
+            let cand = rect.clampPoint(x: x, y: y)
+            let dx = cand.x - x
+            let dy = cand.y - y
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestPoint = cand
+            }
+        }
+        return bestPoint
     }
 }

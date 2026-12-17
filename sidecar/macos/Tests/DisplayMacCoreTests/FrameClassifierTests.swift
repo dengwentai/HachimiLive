@@ -89,8 +89,9 @@ struct FrameClassifierTests {
         #expect(decodedRes == res)
     }
 
-    @Test("FrameStateClassifier classifies STATIC after change onset + 3 stable frames")
+    @Test("FrameStateClassifier classifies STATIC after change onset + 2 stable frames")
     func classifierStatic() {
+        #expect(FrameStateClassifier.stableFrameCount == 2)
         let classifier = FrameStateClassifier()
         let baseGrid = makeGrid(fill: 50)
         let changedGrid = makeGrid(fill: 50, edits: makeBlockEdits(start: 200, count: 60, value: 220))
@@ -100,15 +101,14 @@ struct FrameClassifierTests {
             makeFrame(seq: 2, ts: 1033, grid: changedGrid),
             makeFrame(seq: 3, ts: 1066, grid: changedGrid),
             makeFrame(seq: 4, ts: 1100, grid: changedGrid),
-            makeFrame(seq: 5, ts: 1133, grid: changedGrid),
         ]
 
         #expect(classifier.shouldSettleEarly(baseline: baseline, window: window))
         let result = classifier.classify(baseline: baseline, window: window)
         #expect(result.status == .static)
         #expect(result.selectedFrames.count == 1)
-        #expect(result.selectedFrames[0].seq == 5)
-        #expect(result.timestampsMs == [1133])
+        #expect(result.selectedFrames[0].seq == 4)
+        #expect(result.timestampsMs == [1100])
         #expect(result.diffRatio > 0.02)
     }
 
@@ -630,5 +630,208 @@ struct FrameClassifierTests {
         #expect(deduped.count == 2)
         #expect(deduped[0].windowID == 74239)
         #expect(deduped[1].windowID == 74999)
+    }
+
+    @Test("WatchFrameEvent round-trips through WireCodec with exact JSON keys and 32 MiB frame limit")
+    func watchFrameEventWireCodecRoundTrip() throws {
+        #expect(WireCodec.maxFrameBytes == 32 * 1024 * 1024)
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0xFF, 0xD9])
+        let ev = WatchFrameEvent(
+            seq: 77,
+            width: 1920,
+            height: 1080,
+            status: FrameStatus.static.rawValue,
+            diffRatio: 0.042
+        )
+        let evVal = try JSONValue.from(ev)
+        guard case .object(let evObj) = evVal else {
+            Issue.record("Expected JSON object for WatchFrameEvent")
+            return
+        }
+        #expect(evObj["seq"] == .int(77))
+        #expect(evObj["width"] == .int(1920))
+        #expect(evObj["height"] == .int(1080))
+        #expect(evObj["status"] == .string("STATIC"))
+        #expect(evObj["diff_ratio"] == .double(0.042))
+
+        let header = WireHeader(
+            kind: "event",
+            id: 0,
+            method: "watch_event",
+            params: evVal,
+            result: evVal
+        )
+        let encoded = try WireCodec.encode(header: header, frames: [jpeg])
+        let decoded = try WireCodec.decode(from: encoded)
+        #expect(decoded.header.kind == "event")
+        #expect(decoded.header.method == "watch_event")
+        #expect(decoded.frames == [jpeg])
+        let decodedEv = try #require(decoded.header.result).decode(WatchFrameEvent.self)
+        #expect(decodedEv == ev)
+    }
+
+    @Test("FrameStateClassifier settles early after 2 consecutive stable frames (3 frames min)")
+    func classifierTwoFrameEarlySettle() {
+        let classifier = FrameStateClassifier()
+        let baseGrid = makeGrid(fill: 100)
+        let changedGrid = makeGrid(fill: 180)
+        let baseline = makeFrame(seq: 1, ts: 1000, grid: baseGrid)
+
+        let oneStable = [
+            makeFrame(seq: 2, ts: 1030, grid: changedGrid),
+            makeFrame(seq: 3, ts: 1060, grid: changedGrid),
+        ]
+        #expect(!classifier.shouldSettleEarly(baseline: baseline, window: oneStable))
+
+        let twoStable = [
+            makeFrame(seq: 2, ts: 1030, grid: changedGrid),
+            makeFrame(seq: 3, ts: 1060, grid: changedGrid),
+            makeFrame(seq: 4, ts: 1090, grid: changedGrid),
+        ]
+        #expect(classifier.shouldSettleEarly(baseline: baseline, window: twoStable))
+    }
+
+    @Test("FrameStateClassifier classifies mid-window flicker reverting below activeThreshold as NO_CHANGE")
+    func classifierNoChangeRevertOnFlicker() {
+        let classifier = FrameStateClassifier()
+        let baseGrid = makeGrid(fill: 200)
+        let flickerGrid = makeGrid(fill: 200, edits: makeBlockEdits(start: 0, count: 6, value: 100))
+        let baseline = makeFrame(seq: 1, ts: 1000, grid: baseGrid)
+        let window = [
+            makeFrame(seq: 2, ts: 1030, grid: flickerGrid),
+            makeFrame(seq: 3, ts: 1060, grid: baseGrid),
+            makeFrame(seq: 4, ts: 1090, grid: baseGrid),
+            makeFrame(seq: 5, ts: 1120, grid: baseGrid),
+        ]
+
+        let result = classifier.classify(baseline: baseline, window: window)
+        #expect(result.status == .noChange)
+        #expect(result.selectedFrames.count == 1)
+        #expect(result.selectedFrames[0].seq == 5)
+        #expect(result.diffRatio == 0.0)
+    }
+
+    private func rectsIntersect(_ a: DisplayRect, _ b: DisplayRect) -> Bool {
+        a.minX < b.maxX && a.maxX > b.minX && a.minY < b.maxY && a.maxY > b.minY
+    }
+
+    private func sharesEdgeWithAny(virtualRect: DisplayRect, physicalBounds: [DisplayRect]) -> Bool {
+        for r in physicalBounds {
+            if rectsIntersect(virtualRect, r) {
+                return true
+            }
+            let touchX = virtualRect.minX == r.maxX || virtualRect.maxX == r.minX
+            let overlapY = max(virtualRect.minY, r.minY) < min(virtualRect.maxY, r.maxY)
+            if touchX && overlapY {
+                return true
+            }
+            let touchY = virtualRect.minY == r.maxY || virtualRect.maxY == r.minY
+            let overlapX = max(virtualRect.minX, r.minX) < min(virtualRect.maxX, r.maxX)
+            if touchY && overlapX {
+                return true
+            }
+        }
+        return false
+    }
+
+    @Test("VirtualDisplayGeometry computes diagonal parking origin, edge sharing, and physical clamping")
+    func virtualDisplayGeometryOperations() {
+        #expect(VirtualDisplayGeometry.computeDiagonalParkingOrigin(physicalBounds: []) == (0, 0))
+
+        let single = [DisplayRect(x: 0, y: 0, width: 1920, height: 1080)]
+        let singleOrigin = VirtualDisplayGeometry.computeDiagonalParkingOrigin(physicalBounds: single)
+        #expect(singleOrigin == (1920, 1080))
+        let singleVirtual = DisplayRect(x: Double(singleOrigin.x), y: Double(singleOrigin.y), width: 1280, height: 800)
+        #expect(!sharesEdgeWithAny(virtualRect: singleVirtual, physicalBounds: single))
+
+        let adjacentRight = DisplayRect(x: 1920, y: 0, width: 1280, height: 800)
+        #expect(sharesEdgeWithAny(virtualRect: adjacentRight, physicalBounds: single))
+        let adjacentBottom = DisplayRect(x: 0, y: 1080, width: 1280, height: 800)
+        #expect(sharesEdgeWithAny(virtualRect: adjacentBottom, physicalBounds: single))
+        let overlapping = DisplayRect(x: 1800, y: 900, width: 1280, height: 800)
+        #expect(sharesEdgeWithAny(virtualRect: overlapping, physicalBounds: single))
+
+        let dual = [
+            DisplayRect(x: 0, y: 0, width: 1920, height: 1080),
+            DisplayRect(x: 1920, y: -200, width: 2560, height: 1440),
+        ]
+        let dualOrigin = VirtualDisplayGeometry.computeDiagonalParkingOrigin(physicalBounds: dual)
+        #expect(dualOrigin == (4480, 1240))
+        let dualVirtual = DisplayRect(x: Double(dualOrigin.x), y: Double(dualOrigin.y), width: 1280, height: 800)
+        #expect(!sharesEdgeWithAny(virtualRect: dualVirtual, physicalBounds: dual))
+
+        let inside = VirtualDisplayGeometry.clampToNearestPhysical(x: 500, y: 400, physicalBounds: dual)
+        #expect(inside == (500, 400))
+
+        let escaped = VirtualDisplayGeometry.clampToNearestPhysical(x: 4520, y: 1300, physicalBounds: dual)
+        #expect(escaped == (4479, 1239))
+        #expect(dual[1].contains(x: escaped.x, y: escaped.y))
+
+        let belowFirst = VirtualDisplayGeometry.clampToNearestPhysical(x: 400, y: 1200, physicalBounds: dual)
+        #expect(belowFirst == (400, 1079))
+        #expect(dual[0].contains(x: belowFirst.x, y: belowFirst.y))
+
+        #expect(VirtualDisplayGeometry.clampToNearestPhysical(x: 12, y: 34, physicalBounds: []) == (12, 34))
+    }
+
+    @Test("FrameStateClassifier matches all shared replay cases in bench/replay/classifier_cases.json")
+    func sharedReplayClassifierCases() throws {
+        struct ReplayPatch: Decodable {
+            let start: Int
+            let len: Int
+            let value: UInt8
+        }
+        struct ReplayFrame: Decodable {
+            let timestamp_ms: Int64
+            let fill: UInt8
+            let patches: [ReplayPatch]?
+        }
+        struct ReplayCase: Decodable {
+            let name: String
+            let baseline_fill: UInt8
+            let frames: [ReplayFrame]
+            let expected_status: String
+            let expected_frame_count: Int
+        }
+        struct ReplaySuite: Decodable {
+            let cases: [ReplayCase]
+        }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fixtureURL = repoRoot
+            .appendingPathComponent("bench")
+            .appendingPathComponent("replay")
+            .appendingPathComponent("classifier_cases.json")
+
+        let data = try Data(contentsOf: fixtureURL)
+        let suite = try JSONDecoder().decode(ReplaySuite.self, from: data)
+        #expect(!suite.cases.isEmpty)
+
+        let classifier = FrameStateClassifier()
+        for tc in suite.cases {
+            let baseline = makeFrame(seq: 0, ts: 900, grid: makeGrid(fill: tc.baseline_fill))
+            var window: [FrameRecord<UInt64>] = []
+            window.reserveCapacity(tc.frames.count)
+            for (idx, fs) in tc.frames.enumerated() {
+                var grid = makeGrid(fill: fs.fill)
+                for patch in fs.patches ?? [] {
+                    let end = min(patch.start + patch.len, FrameStateClassifier.cellCount)
+                    if patch.start < end {
+                        for cellIdx in patch.start..<end {
+                            grid[cellIdx] = patch.value
+                        }
+                    }
+                }
+                window.append(makeFrame(seq: UInt64(idx + 1), ts: fs.timestamp_ms, grid: grid))
+            }
+            let result = classifier.classify(baseline: baseline, window: window)
+            #expect(result.status.rawValue == tc.expected_status, "Case \(tc.name) status mismatch")
+            #expect(result.selectedFrames.count == tc.expected_frame_count, "Case \(tc.name) frame count mismatch")
+        }
     }
 }

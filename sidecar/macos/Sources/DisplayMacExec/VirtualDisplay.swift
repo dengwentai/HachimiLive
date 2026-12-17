@@ -1,5 +1,6 @@
 import ApplicationServices
 import CoreGraphics
+import DisplayMacCore
 import Foundation
 import ObjectiveC.runtime
 
@@ -86,6 +87,7 @@ public final class VirtualDisplayManager: @unchecked Sendable {
 
         if let (obj, displayID) = createVirtualDisplay(width: UInt32(targetW), height: UInt32(targetH)) {
             waitForDisplayBounds(displayID)
+            parkDisplayDiagonally(displayID)
             let info = DisplayInfo(
                 displayID: displayID,
                 width: targetW,
@@ -183,6 +185,59 @@ public final class VirtualDisplayManager: @unchecked Sendable {
         for _ in 0..<15 {
             let bounds = CGDisplayBounds(displayID)
             if bounds.width > 0 && bounds.height > 0 {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+
+    public static func physicalDisplayRects(excluding displayID: CGDirectDisplayID) -> [DisplayRect] {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else {
+            return []
+        }
+        var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+        guard CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success else {
+            return []
+        }
+        var rects: [DisplayRect] = []
+        rects.reserveCapacity(Int(displayCount))
+        for otherID in displays where otherID != displayID {
+            let b = CGDisplayBounds(otherID)
+            if !b.isEmpty {
+                rects.append(DisplayRect(
+                    x: Double(b.origin.x),
+                    y: Double(b.origin.y),
+                    width: Double(b.size.width),
+                    height: Double(b.size.height)
+                ))
+            }
+        }
+        return rects
+    }
+
+    private func parkDisplayDiagonally(_ displayID: CGDirectDisplayID) {
+        let physicalBounds = Self.physicalDisplayRects(excluding: displayID)
+        guard !physicalBounds.isEmpty else { return }
+
+        let (parkX, parkY) = VirtualDisplayGeometry.computeDiagonalParkingOrigin(physicalBounds: physicalBounds)
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
+            return
+        }
+        if CGConfigureDisplayOrigin(cfg, displayID, parkX, parkY) == .success {
+            if CGCompleteDisplayConfiguration(cfg, .forSession) == .success {
+                waitForDisplayOrigin(displayID, expectedX: Double(parkX), expectedY: Double(parkY))
+            }
+        } else {
+            CGCancelDisplayConfiguration(cfg)
+        }
+    }
+
+    private func waitForDisplayOrigin(_ displayID: CGDirectDisplayID, expectedX: Double, expectedY: Double) {
+        for _ in 0..<10 {
+            let bounds = CGDisplayBounds(displayID)
+            if abs(Double(bounds.origin.x) - expectedX) <= 1.0 && abs(Double(bounds.origin.y) - expectedY) <= 1.0 {
                 return
             }
             Thread.sleep(forTimeInterval: 0.02)

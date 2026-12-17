@@ -17,7 +17,17 @@ public struct SendableCGImage: @unchecked Sendable {
 public typealias CapturedFrame = FrameRecord<SendableCGImage>
 
 public final class FrameStream: @unchecked Sendable {
+    public static let previewJPEGQuality: Double = 0.92
+    public static let previewMinIntervalMs: Int64 = 25
+    public static let maxPreviewWidth: Int = 2560
+    public static let maxPreviewHeight: Int = 1600
+    public static let agentJPEGQuality: Double = 0.70
+    public static let maxAgentWidth: Int = 1280
+    public static let maxAgentHeight: Int = 720
+    public static let watchMinIntervalMs: Int64 = 1_000
+
     public typealias PreviewHandler = @Sendable (_ jpeg: Data, _ width: Int, _ height: Int, _ seq: UInt64) -> Void
+    public typealias WatchHandler = @Sendable (_ jpeg: Data, _ width: Int, _ height: Int, _ seq: UInt64, _ diffRatio: Double) -> Void
 
     private enum PreviewAction: Sendable {
         case none
@@ -25,9 +35,24 @@ public final class FrameStream: @unchecked Sendable {
         case schedule(waitMs: Int)
     }
 
+    private enum WatchAction: Sendable {
+        case none
+        case encode(
+            handler: WatchHandler,
+            image: SendableCGImage,
+            width: Int,
+            height: Int,
+            seq: UInt64,
+            diffRatio: Double,
+            generation: UInt64
+        )
+        case schedule(waitMs: Int, generation: UInt64)
+    }
+
     private let lock = NSLock()
     private let captureQueue = DispatchQueue(label: "com.hachimi.display.capture", qos: .userInteractive)
     private let previewQueue = DispatchQueue(label: "com.hachimi.display.preview", qos: .utility)
+    private let watchQueue = DispatchQueue(label: "com.hachimi.display.watch", qos: .utility)
 
     private var ringBuffer = FrameRingBuffer<SendableCGImage>(maxCapacity: 60, maxAgeMs: 2_000)
     private var nextSeq: UInt64 = 1
@@ -36,7 +61,11 @@ public final class FrameStream: @unchecked Sendable {
     private var lastPreviewedSeq: UInt64 = 0
     private var previewEncoding = false
     private var previewScheduled = false
-    private let previewMinIntervalMs: Int64 = 20
+    private var lastWatchSentMs: Int64 = 0
+    private var lastWatchGrid: [UInt8]?
+    private var watchEncoding = false
+    private var watchScheduled = false
+    private var streamGeneration: UInt64 = 0
 
     private var stream: SCStream?
     private var outputProxy: StreamOutputProxy?
@@ -47,11 +76,16 @@ public final class FrameStream: @unchecked Sendable {
     private var targetHeight: Int = 800
     private var streamHealthy = false
     private var previewHandler: PreviewHandler?
+    private var watchHandler: WatchHandler?
 
     public init() {}
 
     public func setPreviewHandler(_ handler: PreviewHandler?) {
         lock.withLock { self.previewHandler = handler }
+    }
+
+    public func setWatchHandler(_ handler: WatchHandler?) {
+        lock.withLock { self.watchHandler = handler }
     }
 
     public func start(displayID: CGDirectDisplayID, width: Int, height: Int) async throws {
@@ -103,6 +137,11 @@ public final class FrameStream: @unchecked Sendable {
             self.lastPreviewedSeq = 0
             self.lastPreviewSentMs = 0
             self.previewScheduled = false
+            self.lastWatchSentMs = 0
+            self.lastWatchGrid = nil
+            self.watchEncoding = false
+            self.watchScheduled = false
+            self.streamGeneration &+= 1
             self.streamHealthy = false
             return s
         }
@@ -173,7 +212,7 @@ public final class FrameStream: @unchecked Sendable {
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let grid = Self.downsampleCGImage(image)
         let now = Self.nowMs()
-        let (frame, action) = lock.withLock { () -> (CapturedFrame, PreviewAction) in
+        let (frame, action, watchAction) = lock.withLock { () -> (CapturedFrame, PreviewAction, WatchAction) in
             let seq = nextSeq
             nextSeq += 1
             let rec = CapturedFrame(
@@ -186,9 +225,10 @@ public final class FrameStream: @unchecked Sendable {
             )
             ringBuffer.append(rec)
             latestContentSeq = seq
-            return (rec, dispatchPreviewIfNeededLocked())
+            return (rec, dispatchPreviewIfNeededLocked(), dispatchWatchIfNeededLocked())
         }
         executePreviewAction(action)
+        executeWatchAction(watchAction)
         return frame
     }
 
@@ -203,8 +243,8 @@ public final class FrameStream: @unchecked Sendable {
         }
         let grid = Self.downsampleCGImage(image)
         let now = Self.nowMs()
-        let action = lock.withLock { () -> PreviewAction in
-            guard self.activeFilter != nil else { return .none }
+        let (action, watchAction) = lock.withLock { () -> (PreviewAction, WatchAction) in
+            guard self.activeFilter != nil else { return (.none, .none) }
             let seq = nextSeq
             nextSeq += 1
             let rec = CapturedFrame(
@@ -217,9 +257,10 @@ public final class FrameStream: @unchecked Sendable {
             )
             ringBuffer.append(rec)
             latestContentSeq = seq
-            return dispatchPreviewIfNeededLocked()
+            return (dispatchPreviewIfNeededLocked(), dispatchWatchIfNeededLocked())
         }
         executePreviewAction(action)
+        executeWatchAction(watchAction)
     }
 
     public static func encodePNG(_ image: CGImage) -> Data? {
@@ -235,6 +276,44 @@ public final class FrameStream: @unchecked Sendable {
         CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
+    }
+
+    public static func scaleIfNeeded(_ image: CGImage, maxWidth: Int, maxHeight: Int) -> CGImage {
+        guard maxWidth > 0, maxHeight > 0 else { return image }
+        let w = image.width
+        let h = image.height
+        guard w > maxWidth || h > maxHeight else { return image }
+        let scale = min(Double(maxWidth) / Double(max(1, w)), Double(maxHeight) / Double(max(1, h)))
+        let dstW = max(1, Int((Double(w) * scale).rounded()))
+        let dstH = max(1, Int((Double(h) * scale).rounded()))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        )
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: dstW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        return ctx.makeImage() ?? image
+    }
+
+    public static func encodePreviewJPEG(_ image: CGImage) -> Data? {
+        let scaled = scaleIfNeeded(image, maxWidth: maxPreviewWidth, maxHeight: maxPreviewHeight)
+        return encodeJPEG(scaled, quality: previewJPEGQuality)
+    }
+
+    public static func encodeAgentJPEG(_ image: CGImage) -> Data? {
+        let scaled = scaleIfNeeded(image, maxWidth: maxAgentWidth, maxHeight: maxAgentHeight)
+        return encodeJPEG(scaled, quality: agentJPEGQuality)
     }
 
     public static func encodeJPEG(_ image: CGImage, quality: Double = 0.65) -> Data? {
@@ -325,6 +404,11 @@ public final class FrameStream: @unchecked Sendable {
             self.lastPreviewedSeq = 0
             self.lastPreviewSentMs = 0
             self.previewScheduled = false
+            self.lastWatchSentMs = 0
+            self.lastWatchGrid = nil
+            self.watchEncoding = false
+            self.watchScheduled = false
+            self.streamGeneration &+= 1
             self.streamHealthy = true
         }
 
@@ -345,7 +429,7 @@ public final class FrameStream: @unchecked Sendable {
 
         let now = Self.nowMs()
         let elapsed = now - lastPreviewSentMs
-        if elapsed < 0 || elapsed >= previewMinIntervalMs {
+        if elapsed < 0 || elapsed >= Self.previewMinIntervalMs {
             previewEncoding = true
             previewScheduled = false
             lastPreviewSentMs = now
@@ -361,7 +445,7 @@ public final class FrameStream: @unchecked Sendable {
 
         if !previewScheduled {
             previewScheduled = true
-            let waitMs = max(1, Int(previewMinIntervalMs - elapsed))
+            let waitMs = max(1, Int(Self.previewMinIntervalMs - elapsed))
             return .schedule(waitMs: waitMs)
         }
 
@@ -374,7 +458,7 @@ public final class FrameStream: @unchecked Sendable {
             return
         case let .encode(handler, image, width, height, seq):
             previewQueue.async { [weak self] in
-                if let jpeg = Self.encodeJPEG(image.cgImage, quality: 0.65) {
+                if let jpeg = Self.encodePreviewJPEG(image.cgImage) {
                     handler(jpeg, width, height, seq)
                 }
                 guard let self else { return }
@@ -392,6 +476,82 @@ public final class FrameStream: @unchecked Sendable {
                     return self.dispatchPreviewIfNeededLocked()
                 }
                 self.executePreviewAction(followUp)
+            }
+        }
+    }
+
+    private func dispatchWatchIfNeededLocked() -> WatchAction {
+        guard let handler = watchHandler,
+              !watchEncoding,
+              let latest = ringBuffer.latest else {
+            return .none
+        }
+
+        let ratio: Double
+        if let prevGrid = lastWatchGrid {
+            ratio = FrameStateClassifier.diffRatio(prevGrid, latest.grid)
+            if ratio < FrameStateClassifier.activeThreshold {
+                return .none
+            }
+        } else {
+            ratio = 1.0
+        }
+
+        let now = Self.nowMs()
+        let elapsed = now - lastWatchSentMs
+        if lastWatchSentMs == 0 || elapsed < 0 || elapsed >= Self.watchMinIntervalMs {
+            watchEncoding = true
+            watchScheduled = false
+            lastWatchSentMs = now
+            lastWatchGrid = latest.grid
+            return .encode(
+                handler: handler,
+                image: latest.payload,
+                width: latest.width,
+                height: latest.height,
+                seq: latest.seq,
+                diffRatio: ratio,
+                generation: streamGeneration
+            )
+        }
+
+        if !watchScheduled {
+            watchScheduled = true
+            let waitMs = max(1, Int(Self.watchMinIntervalMs - elapsed))
+            return .schedule(waitMs: waitMs, generation: streamGeneration)
+        }
+
+        return .none
+    }
+
+    private func executeWatchAction(_ action: WatchAction) {
+        switch action {
+        case .none:
+            return
+        case let .encode(handler, image, width, height, seq, diffRatio, generation):
+            watchQueue.async { [weak self] in
+                let jpeg = Self.encodeAgentJPEG(image.cgImage)
+                guard let self else { return }
+                let stillCurrent = self.lock.withLock { self.streamGeneration == generation }
+                if stillCurrent, let jpeg {
+                    handler(jpeg, width, height, seq, diffRatio)
+                }
+                let followUp = self.lock.withLock { () -> WatchAction in
+                    guard self.streamGeneration == generation else { return .none }
+                    self.watchEncoding = false
+                    return self.dispatchWatchIfNeededLocked()
+                }
+                self.executeWatchAction(followUp)
+            }
+        case let .schedule(waitMs, generation):
+            watchQueue.asyncAfter(deadline: .now() + .milliseconds(waitMs)) { [weak self] in
+                guard let self else { return }
+                let followUp = self.lock.withLock { () -> WatchAction in
+                    guard self.streamGeneration == generation else { return .none }
+                    self.watchScheduled = false
+                    return self.dispatchWatchIfNeededLocked()
+                }
+                self.executeWatchAction(followUp)
             }
         }
     }
@@ -426,7 +586,7 @@ public final class FrameStream: @unchecked Sendable {
 
         let now = Self.nowMs()
         let sendable = SendableCGImage(cgImage)
-        let action = lock.withLock { () -> PreviewAction in
+        let (action, watchAction) = lock.withLock { () -> (PreviewAction, WatchAction) in
             let s = nextSeq
             nextSeq += 1
             let rec = CapturedFrame(
@@ -439,9 +599,10 @@ public final class FrameStream: @unchecked Sendable {
             )
             ringBuffer.append(rec)
             latestContentSeq = s
-            return dispatchPreviewIfNeededLocked()
+            return (dispatchPreviewIfNeededLocked(), dispatchWatchIfNeededLocked())
         }
         executePreviewAction(action)
+        executeWatchAction(watchAction)
     }
 
     private func extractFrame(from pixelBuffer: CVPixelBuffer) -> (CGImage, [UInt8], Int, Int)? {
