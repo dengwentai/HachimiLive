@@ -516,7 +516,15 @@ public final class HybridExecutor: @unchecked Sendable {
             )
             return (result, encodedFrames)
         }
+        var usedKeyboardAction = false
+        var abortedReason: String?
         defer {
+            if usedKeyboardAction && (abortedReason != nil || currentCancelReason() != nil) {
+                releaseModifierKeys(
+                    [.maskCommand, .maskShift, .maskAlternate, .maskControl],
+                    source: makePrivateKeyboardSource()
+                )
+            }
             lock.withLock {
                 if activeChunkID == params.chunkID {
                     activeChunkID = nil
@@ -572,7 +580,6 @@ public final class HybridExecutor: @unchecked Sendable {
 
         var executedCount = 0
         var highestLayer: ExecutionLayer = .ax
-        var abortedReason: String?
 
         if isStandaloneWait {
             let maxWaitMs = Int64(min(max(params.actions[0].ms ?? 1_000, 100), 3_000))
@@ -622,6 +629,10 @@ public final class HybridExecutor: @unchecked Sendable {
                         abortedReason = "diff_threshold_exceeded"
                         break
                     }
+                }
+
+                if actionVerb == "key" || actionVerb == "type" {
+                    usedKeyboardAction = true
                 }
 
                 let hasSubsequentKeyboard = params.skipSettle || params.actions.dropFirst(idx + 1).contains { next in
@@ -737,7 +748,7 @@ public final class HybridExecutor: @unchecked Sendable {
                     nowMs: FrameStream.nowMs(),
                     recencyMs: 120
                 ) {
-                let dynamicDeadlineMs = settleStartMs + 1_500
+                let dynamicDeadlineMs = settleStartMs + 450
                 while FrameStream.nowMs() < dynamicDeadlineMs {
                     if currentCancelReason() != nil {
                         break
@@ -750,7 +761,7 @@ public final class HybridExecutor: @unchecked Sendable {
                         baseline: baseline,
                         window: finalWindow,
                         nowMs: nowMs,
-                        settleHoldMs: 280
+                        settleHoldMs: 180
                     ) {
                         break
                     }

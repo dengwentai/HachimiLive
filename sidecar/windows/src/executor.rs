@@ -623,13 +623,13 @@ impl HybridExecutor {
                 && !self.is_cancelled()
                 && is_actively_moving(&baseline, &window, now_ms(), 120)
             {
-                let dynamic_deadline = settle_start_ms + 1_500;
+                let dynamic_deadline = settle_start_ms + 450;
                 while now_ms() < dynamic_deadline && !self.is_cancelled() {
                     thread::sleep(Duration::from_millis(30));
                     self.frame_stream.record_heartbeat_if_idle();
                     let now = now_ms();
                     window = self.frame_stream.frames_since(settle_start_ms);
-                    if is_wait_settled(&baseline, &window, now, 280) {
+                    if is_wait_settled(&baseline, &window, now, 180) {
                         break;
                     }
                 }
