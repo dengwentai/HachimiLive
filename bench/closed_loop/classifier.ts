@@ -11,7 +11,7 @@ export const DYNAMIC_LOOKBACK_MS = 400;
 export const RING_MAX_CAPACITY = 60;
 export const RING_MAX_AGE_MS = 2000;
 
-export type FrameStatus = "STATIC" | "DYNAMIC" | "NO_CHANGE" | "ZOOM_CROP";
+export type FrameStatus = "STATIC" | "DYNAMIC" | "ZOOM_CROP";
 
 export interface RingFrame<T> {
   seq: number;
@@ -120,7 +120,7 @@ export interface Classification<T> {
 
 export function classify<T>(baseline: RingFrame<T>, window: RingFrame<T>[]): Classification<T> {
   if (window.length === 0) {
-    return { status: "NO_CHANGE", diffRatio: 0, selected: [baseline] };
+    return { status: "STATIC", diffRatio: 0, selected: [baseline] };
   }
   const mask = detectPeriodicNoiseMask(window);
   const latest = window[window.length - 1];
@@ -141,7 +141,7 @@ export function classify<T>(baseline: RingFrame<T>, window: RingFrame<T>[]): Cla
   }
 
   if (maxBaseDiff < ACTIVE_THRESHOLD && maxStepDiff < ACTIVE_THRESHOLD) {
-    return { status: "NO_CHANGE", diffRatio: finalDiff, selected: [latest] };
+    return { status: "STATIC", diffRatio: finalDiff, selected: [latest] };
   }
 
   const tail = stepDiffs.slice(-STABLE_FRAME_COUNT);
@@ -162,10 +162,6 @@ export function classify<T>(baseline: RingFrame<T>, window: RingFrame<T>[]): Cla
     }
     const selected = best.seq === latest.seq ? [latest] : [best, latest];
     return { status: "DYNAMIC", diffRatio: Math.max(finalDiff, maxStepDiff), selected };
-  }
-
-  if (finalDiff < ACTIVE_THRESHOLD) {
-    return { status: "NO_CHANGE", diffRatio: finalDiff, selected: [latest] };
   }
 
   return { status: "STATIC", diffRatio: finalDiff, selected: [latest] };

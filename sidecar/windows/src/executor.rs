@@ -405,7 +405,7 @@ impl HybridExecutor {
                 seq: baseline.seq,
                 width: baseline.width,
                 height: baseline.height,
-                status: "NO_CHANGE".to_string(),
+                status: "STATIC".to_string(),
                 diff_ratio: 0.0,
                 timestamps_ms: vec![baseline.timestamp_ms],
             };

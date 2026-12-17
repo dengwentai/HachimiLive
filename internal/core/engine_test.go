@@ -635,7 +635,6 @@ func TestSingleFlightFenceSuppressesWatchDuringActAndStreamsInWatch(t *testing.T
 
 	time.Sleep(60 * time.Millisecond)
 
-	orch.HandleWatchEvent(FrameBundle{Status: FrameNoChange, PNGs: [][]byte{[]byte("ignored-no-change")}})
 	orch.HandleWatchEvent(FrameBundle{Status: FrameDynamic, PNGs: [][]byte{[]byte("live-watch-frame-1")}})
 	orch.HandleWatchEvent(FrameBundle{Status: FrameDynamic, PNGs: [][]byte{[]byte("live-watch-frame-2-throttled")}})
 	time.Sleep(60 * time.Millisecond)
@@ -1303,7 +1302,7 @@ func TestSessionEOFAutoRecoversMidTask(t *testing.T) {
 	collector.mu.Unlock()
 }
 
-func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
+func TestStreamNativeStaticAndDynamicMultiFrameDelivery(t *testing.T) {
 	dialer := &fakeLiveDialer{}
 	drv := newFakeDriver()
 	collector := newEventCollector()
@@ -1324,8 +1323,8 @@ func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
 			Frame: FrameBundle{
 				Width:  1280,
 				Height: 800,
-				Status: FrameNoChange,
-				PNGs:   [][]byte{[]byte("duplicate-unchanged-frame")},
+				Status: FrameStatic,
+				PNGs:   [][]byte{[]byte("settled-static-frame")},
 			},
 		}, nil
 	}
@@ -1333,24 +1332,24 @@ func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
 
 	sess.eventsCh <- LiveServerEvent{
 		ToolCalls: []LiveToolCall{{
-			ID:   "nc-1",
+			ID:   "st-1",
 			Name: "click",
 			Args: map[string]any{"x": 100, "y": 100},
 		}},
 	}
-	sess.waitFor(t, "NO_CHANGE response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	sess.waitFor(t, "STATIC response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
 
 	sess.mu.Lock()
-	ncResp := sess.toolResps[0][0]
+	stResp := sess.toolResps[0][0]
 	sess.mu.Unlock()
-	if len(ncResp.JPEGs) != 1 {
-		t.Fatalf("NO_CHANGE must still attach causal frame for attention-head grounding, got %d", len(ncResp.JPEGs))
+	if len(stResp.JPEGs) != 1 {
+		t.Fatalf("STATIC must attach causal frame for attention-head grounding, got %d", len(stResp.JPEGs))
 	}
-	if _, hasAX := ncResp.Response["ax_snapshot"]; hasAX {
-		t.Fatalf("NO_CHANGE must omit ax_snapshot, got %+v", ncResp.Response)
+	if stResp.Response["frame_status"] != string(FrameStatic) {
+		t.Fatalf("expected frame_status=STATIC, got %+v", stResp.Response)
 	}
-	if _, hasHint := ncResp.Response["hint"]; hasHint {
-		t.Fatalf("NO_CHANGE must report raw physical status without heuristic prose hints, got %+v", ncResp.Response)
+	if _, hasHint := stResp.Response["hint"]; hasHint {
+		t.Fatalf("STATIC must report raw physical status without heuristic prose hints, got %+v", stResp.Response)
 	}
 
 	drv.mu.Lock()
@@ -1520,15 +1519,15 @@ func TestPinnedGoalDoneDoubtGateAndVoiceContinuationNudge(t *testing.T) {
 	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
 		return ChunkResult{
 			ChunkID:       req.ChunkID,
-			ExecutedCount: len(req.Actions),
+			ExecutedCount: 0,
 			LayerUsed:     "CG",
 			Frame: FrameBundle{
 				Width:  1280,
 				Height: 800,
-				Status: FrameNoChange,
-				PNGs:   [][]byte{[]byte("chess-no-change-jpeg")},
+				Status: FrameStatic,
+				PNGs:   [][]byte{[]byte("chess-error-jpeg")},
 			},
-		}, nil
+		}, errors.New("click target unavailable")
 	}
 	drv.mu.Unlock()
 
@@ -1539,14 +1538,14 @@ func TestPinnedGoalDoneDoubtGateAndVoiceContinuationNudge(t *testing.T) {
 			Args: map[string]any{"x": 400, "y": 400},
 		}},
 	}
-	sess.waitFor(t, "NO_CHANGE click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	sess.waitFor(t, "failed click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
 
 	sess.mu.Lock()
 	clickResp := sess.toolResps[0][0].Response
 	sess.mu.Unlock()
 	pinnedGoal, _ := clickResp["pinned_goal"].(string)
 	if !strings.Contains(pinnedGoal, "Solve the daily chess puzzle") || !strings.Contains(pinnedGoal, "Do not view the solution") {
-		t.Fatalf("NO_CHANGE tool response missing pinned_goal with goal and constraint: %+v", clickResp)
+		t.Fatalf("tool response missing pinned_goal with goal and constraint: %+v", clickResp)
 	}
 
 	drv.mu.Lock()
@@ -1566,7 +1565,7 @@ func TestPinnedGoalDoneDoubtGateAndVoiceContinuationNudge(t *testing.T) {
 	holdResp := sess.toolResps[1][0]
 	sess.mu.Unlock()
 	if holdResp.Response["hold_done"] != true {
-		t.Fatalf("expected hold_done=true right after NO_CHANGE, got %+v", holdResp.Response)
+		t.Fatalf("expected hold_done=true right after tool error, got %+v", holdResp.Response)
 	}
 	if len(holdResp.JPEGs) != 1 || string(holdResp.JPEGs[0]) != "done-doubt-fresh-jpeg" {
 		t.Fatalf("expected 1 fresh JPEG on held done, got %q", holdResp.JPEGs)
@@ -1713,7 +1712,11 @@ func TestCheckedClickHitSkipsAXSnapshotFetch(t *testing.T) {
 		Role:  "Button",
 		Title: "Submit",
 	}
+	preClickAXCalls := -1
 	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		drv.mu.Lock()
+		preClickAXCalls = drv.axSnapshotCalls
+		drv.mu.Unlock()
 		return ChunkResult{
 			ChunkID:       req.ChunkID,
 			ExecutedCount: len(req.Actions),
@@ -1721,8 +1724,8 @@ func TestCheckedClickHitSkipsAXSnapshotFetch(t *testing.T) {
 			Frame: FrameBundle{
 				Width:  1280,
 				Height: 800,
-				Status: FrameNoChange,
-				PNGs:   [][]byte{[]byte("submit-no-change-jpeg")},
+				Status: FrameStatic,
+				PNGs:   [][]byte{[]byte("submit-static-jpeg")},
 			},
 		}, nil
 	}
@@ -1750,15 +1753,14 @@ func TestCheckedClickHitSkipsAXSnapshotFetch(t *testing.T) {
 	sess.waitFor(t, "checked click hit response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
 
 	drv.mu.Lock()
-	axCalls := drv.axSnapshotCalls
 	chunks := append([]ExecuteChunkRequest(nil), drv.chunks...)
 	drv.mu.Unlock()
 
 	if len(chunks) != 1 || len(chunks[0].Actions) != 1 || chunks[0].Actions[0].X != 320 || chunks[0].Actions[0].Y != 400 {
 		t.Fatalf("expected 1 click at (320,400), got %+v", chunks)
 	}
-	if axCalls != 0 {
-		t.Fatalf("CaptureAXSnapshot calls during ClickCheckHit = %d, want 0", axCalls)
+	if preClickAXCalls != 0 {
+		t.Fatalf("CaptureAXSnapshot calls during ClickCheckHit = %d, want 0", preClickAXCalls)
 	}
 }
 
@@ -2498,15 +2500,15 @@ func TestPostToolEmptyTurnCompleteNudgesImmediatelyInsteadOfStalling(t *testing.
 	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
 		return ChunkResult{
 			ChunkID:       req.ChunkID,
-			ExecutedCount: len(req.Actions),
+			ExecutedCount: 0,
 			LayerUsed:     "CG",
 			Frame: FrameBundle{
 				Width:  1280,
 				Height: 800,
-				Status: FrameNoChange,
-				PNGs:   [][]byte{[]byte("stall-no-change-jpeg")},
+				Status: FrameStatic,
+				PNGs:   [][]byte{[]byte("stall-error-jpeg")},
 			},
-		}, nil
+		}, errors.New("click failed")
 	}
 
 	dialer := &fakeLiveDialer{}
@@ -2551,54 +2553,7 @@ func TestPostToolEmptyTurnCompleteNudgesImmediatelyInsteadOfStalling(t *testing.
 	}
 }
 
-func TestAXButtonPressNotMarkedDeadClickOnLowPixelDiff(t *testing.T) {
-	drv := newFakeDriver()
-	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
-		return ChunkResult{
-			ChunkID:       req.ChunkID,
-			ExecutedCount: len(req.Actions),
-			LayerUsed:     "AX",
-			Frame: FrameBundle{
-				Width:  1280,
-				Height: 800,
-				Status: FrameNoChange,
-				PNGs:   [][]byte{[]byte("tiny-ax-button-diff-jpeg")},
-			},
-		}, nil
-	}
-
-	dialer := &fakeLiveDialer{}
-	collector := newEventCollector()
-	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeSilent}, collector.record)
-	defer orch.Close()
-
-	if err := orch.SubmitInstruction("Cycle instrument to Synth"); err != nil {
-		t.Fatalf("SubmitInstruction: %v", err)
-	}
-	sess := dialer.latestSession()
-	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
-
-	for i := 1; i <= 4; i++ {
-		sess.eventsCh <- LiveServerEvent{
-			ToolCalls: []LiveToolCall{{
-				ID:   fmt.Sprintf("ax-click-%d", i),
-				Name: "click",
-				Args: map[string]any{"x": 228, "y": 746},
-			}},
-		}
-		sess.waitFor(t, fmt.Sprintf("ax click %d response", i), func(s *fakeLiveSession) bool { return len(s.toolResps) == i })
-		collector.waitForCount(t, "chunk_done", i)
-	}
-
-	drv.mu.Lock()
-	executed := len(drv.chunks)
-	drv.mu.Unlock()
-	if executed != 4 {
-		t.Fatalf("expected all 4 AX button clicks to execute without dead-click refusal, got %d", executed)
-	}
-}
-
-func TestSubtleLocalDiffPromotesNoChangeToStaticAndRefreshesAX(t *testing.T) {
+func TestRepeatedClicksAtSameSpotExecuteAndRefreshAX(t *testing.T) {
 	drv := newFakeDriver()
 	drv.axSnap = AXSnapshot{Items: []AXItem{{Key: "tempo", Line: `input [val="120"] (760,746)`}}}
 	step := 0
@@ -2614,9 +2569,9 @@ func TestSubtleLocalDiffPromotesNoChangeToStaticAndRefreshesAX(t *testing.T) {
 			Frame: FrameBundle{
 				Width:     1280,
 				Height:    800,
-				Status:    FrameNoChange,
-				DiffRatio: 0.0012,
-				PNGs:      [][]byte{[]byte("subtle-drum-or-slider-change-jpeg")},
+				Status:    FrameStatic,
+				DiffRatio: 0.0,
+				PNGs:      [][]byte{[]byte("subtle-toggle-or-slider-jpeg")},
 			},
 		}, nil
 	}
@@ -2626,36 +2581,43 @@ func TestSubtleLocalDiffPromotesNoChangeToStaticAndRefreshesAX(t *testing.T) {
 	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeSilent}, collector.record)
 	defer orch.Close()
 
-	if err := orch.SubmitInstruction("Add drum beats and adjust tempo"); err != nil {
+	if err := orch.SubmitInstruction("Cycle instrument and adjust tempo"); err != nil {
 		t.Fatalf("SubmitInstruction: %v", err)
 	}
 	sess := dialer.latestSession()
 	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
 
-	for i := 1; i <= 3; i++ {
+	for i := 1; i <= 4; i++ {
 		sess.eventsCh <- LiveServerEvent{
 			ToolCalls: []LiveToolCall{{
-				ID:   fmt.Sprintf("subtle-click-%d", i),
+				ID:   fmt.Sprintf("repeat-click-%d", i),
 				Name: "click",
-				Args: map[string]any{"x": 578, "y": 643},
+				Args: map[string]any{"x": 228, "y": 746},
 			}},
 		}
-		sess.waitFor(t, fmt.Sprintf("subtle click %d response", i), func(s *fakeLiveSession) bool { return len(s.toolResps) == i })
+		sess.waitFor(t, fmt.Sprintf("click %d response", i), func(s *fakeLiveSession) bool { return len(s.toolResps) == i })
 		collector.waitForCount(t, "chunk_done", i)
+	}
+
+	drv.mu.Lock()
+	executed := len(drv.chunks)
+	drv.mu.Unlock()
+	if executed != 4 {
+		t.Fatalf("expected all 4 clicks at the same spot to execute without refusal, got %d", executed)
 	}
 
 	sess.mu.Lock()
 	r1 := sess.toolResps[0][0].Response
-	r3 := sess.toolResps[2][0].Response
+	r4 := sess.toolResps[3][0].Response
 	sess.mu.Unlock()
 
 	if r1["frame_status"] != string(FrameStatic) {
-		t.Fatalf("expected subtle diff (0.0012) promoted to STATIC, got %+v", r1)
+		t.Fatalf("expected frame_status=STATIC, got %+v", r1)
 	}
 	if ax1, _ := r1["ax_snapshot"].(string); !strings.Contains(ax1, `val="130"`) {
 		t.Fatalf("expected refreshed ax_snapshot with val=130, got %q", ax1)
 	}
-	if r3["dead_click"] == true || r3["ok"] != true {
-		t.Fatalf("expected 3rd click with subtle diff not refused as dead_click, got %+v", r3)
+	if r4["ok"] != true {
+		t.Fatalf("expected 4th identical click ok=true, got %+v", r4)
 	}
 }

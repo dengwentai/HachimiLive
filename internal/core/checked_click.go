@@ -39,8 +39,6 @@ var axControlLineRe = regexp.MustCompile(`^([a-zA-Z_]+)\s+"([^"]*)"(?:\s+\[[^\]]
 const (
 	clickSnapBasePx      = 160.0
 	clickExactMatchScore = 10
-	deadClickRadiusPx    = 24.0
-	deadClickMaxStrikes  = 2
 	wrongConfirmRadiusPx = 14.0
 )
 
@@ -268,40 +266,6 @@ func DecideCheckedClick(aimX, aimY int, target string, under ElementInfo, snapsh
 	}
 
 	return ClickCheckResult{Outcome: ClickCheckUnknown}
-}
-
-type deadClickTracker struct {
-	hasLast bool
-	lastX   int
-	lastY   int
-	strikes int
-}
-
-func (d *deadClickTracker) Reset() {
-	d.hasLast = false
-	d.strikes = 0
-}
-
-func (d *deadClickTracker) ShouldRefuse(x, y int) bool {
-	if !d.hasLast || d.strikes < deadClickMaxStrikes {
-		return false
-	}
-	return math.Hypot(float64(x-d.lastX), float64(y-d.lastY)) <= deadClickRadiusPx
-}
-
-func (d *deadClickTracker) RecordOutcome(x, y int, changed bool) {
-	if changed {
-		d.Reset()
-		return
-	}
-	if d.hasLast && math.Hypot(float64(x-d.lastX), float64(y-d.lastY)) <= deadClickRadiusPx {
-		d.strikes++
-	} else {
-		d.hasLast = true
-		d.lastX = x
-		d.lastY = y
-		d.strikes = 1
-	}
 }
 
 type wrongClickAllowance struct {

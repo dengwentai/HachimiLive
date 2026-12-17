@@ -134,8 +134,8 @@ struct FrameClassifierTests {
         #expect(result.timestampsMs == [1066, 1462])
     }
 
-    @Test("FrameStateClassifier classifies mid-window spike-and-revert as NO_CHANGE with 1 frame")
-    func classifierSpikeAndRevertNoChange() {
+    @Test("FrameStateClassifier classifies mid-window spike-and-revert as STATIC with 1 frame")
+    func classifierSpikeAndRevertStatic() {
         let classifier = FrameStateClassifier()
         let baseGrid = makeGrid(fill: 80)
         let toastGrid = makeGrid(fill: 80, edits: makeBlockEdits(start: 500, count: 80, value: 240))
@@ -151,15 +151,15 @@ struct FrameClassifierTests {
         ]
 
         let result = classifier.classify(baseline: baseline, window: window)
-        #expect(result.status == .noChange)
+        #expect(result.status == .static)
         #expect(result.selectedFrames.count == 1)
         #expect(result.selectedFrames[0].seq == 7)
         #expect(result.timestampsMs == [2266])
         #expect(result.diffRatio == 0.0)
     }
 
-    @Test("FrameStateClassifier classifies NO_CHANGE on flat frames")
-    func classifierNoChange() {
+    @Test("FrameStateClassifier classifies flat frames as STATIC with 1 frame")
+    func classifierFlatFramesStatic() {
         let classifier = FrameStateClassifier()
         let flat = makeGrid(fill: 120)
         let baseline = makeFrame(seq: 1, ts: 3000, grid: flat)
@@ -171,7 +171,7 @@ struct FrameClassifierTests {
         ]
 
         let result = classifier.classify(baseline: baseline, window: window)
-        #expect(result.status == .noChange)
+        #expect(result.status == .static)
         #expect(result.selectedFrames.count == 1)
         #expect(result.selectedFrames[0].seq == 5)
         #expect(result.diffRatio == 0.0)
@@ -712,8 +712,8 @@ struct FrameClassifierTests {
         #expect(classifier.shouldSettleEarly(baseline: baseline, window: twoStable))
     }
 
-    @Test("FrameStateClassifier classifies mid-window flicker reverting below activeThreshold as NO_CHANGE")
-    func classifierNoChangeRevertOnFlicker() {
+    @Test("FrameStateClassifier classifies mid-window flicker reverting below activeThreshold as STATIC")
+    func classifierStaticRevertOnFlicker() {
         let classifier = FrameStateClassifier()
         let baseGrid = makeGrid(fill: 200)
         let flickerGrid = makeGrid(fill: 200, edits: makeBlockEdits(start: 0, count: 6, value: 100))
@@ -726,7 +726,7 @@ struct FrameClassifierTests {
         ]
 
         let result = classifier.classify(baseline: baseline, window: window)
-        #expect(result.status == .noChange)
+        #expect(result.status == .static)
         #expect(result.selectedFrames.count == 1)
         #expect(result.selectedFrames[0].seq == 5)
         #expect(result.diffRatio == 0.0)

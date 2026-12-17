@@ -216,11 +216,8 @@ func classifyFailureBucket(r TaskResult) string {
 		}
 		return "premature_done"
 	}
-	if r.StopReason == "max_turns" || maxRepeatStreak >= 3 || r.NoChangeCount >= 3 {
+	if r.StopReason == "max_turns" || maxRepeatStreak >= 3 {
 		return "loop_stall"
-	}
-	if r.NoChangeCount >= 1 {
-		return "grounding_miss"
 	}
 	if r.StopReason == "timeout" {
 		return "timeout"

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"testing"
 )
 
@@ -74,29 +73,7 @@ func TestDecideCheckedClickMacOSAXRoles(t *testing.T) {
 	}
 }
 
-func TestDeadClickTrackerTwoStrikesAndReset(t *testing.T) {
-	var tr deadClickTracker
-	if tr.ShouldRefuse(1085, 527) {
-		t.Fatal("should not refuse before any strikes")
-	}
-	tr.RecordOutcome(1085, 527, false)
-	if tr.ShouldRefuse(1085, 527) {
-		t.Fatal("should not refuse after 1 strike")
-	}
-	tr.RecordOutcome(1090, 530, false)
-	if !tr.ShouldRefuse(1082, 525) {
-		t.Fatal("expected refusal on 3rd click within dead-click radius")
-	}
-	if tr.ShouldRefuse(1200, 527) {
-		t.Fatal("should not refuse click at a different location")
-	}
-	tr.RecordOutcome(1085, 527, true)
-	if tr.ShouldRefuse(1085, 527) {
-		t.Fatal("expected reset after screen changed")
-	}
-}
-
-func TestOrchestratorSemanticSnapDeadClickAndAXDedup(t *testing.T) {
+func TestOrchestratorSemanticSnapAndAXDedup(t *testing.T) {
 	dialer := &fakeLiveDialer{}
 	drv := newFakeDriver()
 	drv.axSnap = AXSnapshot{
@@ -146,30 +123,5 @@ func TestOrchestratorSemanticSnapDeadClickAndAXDedup(t *testing.T) {
 	sess.waitFor(t, "dedup tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
 	if _, hasAX := sess.toolResps[1][0].Response["ax_snapshot"]; hasAX {
 		t.Fatalf("expected identical AX snapshot deduplicated on second turn")
-	}
-
-	drv.mu.Lock()
-	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
-		return ChunkResult{
-			ChunkID:       req.ChunkID,
-			ExecutedCount: len(req.Actions),
-			Frame:         FrameBundle{Width: 1280, Height: 800, Status: FrameNoChange, PNGs: [][]byte{[]byte("f-same")}},
-		}, nil
-	}
-	drv.mu.Unlock()
-	for i := 0; i < 3; i++ {
-		sess.eventsCh <- LiveServerEvent{
-			ToolCalls: []LiveToolCall{{
-				ID:   "c-dead-" + string(rune('1'+i)),
-				Name: "click",
-				Args: map[string]any{"x": 500, "y": 500},
-			}},
-		}
-		wantLen := 3 + i
-		sess.waitFor(t, "dead click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == wantLen })
-	}
-	thirdResp := sess.toolResps[4][0].Response
-	if thirdResp["dead_click"] != true {
-		t.Fatalf("expected 3rd identical NO_CHANGE click refused with dead_click=true, got %+v", thirdResp)
 	}
 }

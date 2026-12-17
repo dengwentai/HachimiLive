@@ -253,10 +253,6 @@ func TestRunTaskHighRiskWatchPollerAndMetrics(t *testing.T) {
 		case "/execute_chunk":
 			n := execCalls.Add(1)
 			seq := captureSeq.Add(1)
-			status := "STATIC"
-			if n == 1 {
-				status = "NO_CHANGE"
-			}
 			frameBytes := []byte(fmt.Sprintf("jpeg-exec-frame-%d", seq))
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"chunk_id":       n,
@@ -266,7 +262,7 @@ func TestRunTaskHighRiskWatchPollerAndMetrics(t *testing.T) {
 					"seq":       seq,
 					"width":     1280,
 					"height":    800,
-					"status":    status,
+					"status":    "STATIC",
 					"frame_b64": base64.StdEncoding.EncodeToString(frameBytes),
 				},
 			})
@@ -418,9 +414,6 @@ func TestRunTaskHighRiskWatchPollerAndMetrics(t *testing.T) {
 	}
 	if res.AudioBytesOut != 64 {
 		t.Fatalf("audio_bytes_out = %d, want 64", res.AudioBytesOut)
-	}
-	if res.NoChangeCount != 1 {
-		t.Fatalf("no_change_count = %d, want 1", res.NoChangeCount)
 	}
 	if res.ReactionMs != 412 {
 		t.Fatalf("reaction_ms = %d, want 412", res.ReactionMs)

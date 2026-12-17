@@ -543,7 +543,7 @@ public final class HybridExecutor: @unchecked Sendable {
                 seq: latest?.seq ?? 0,
                 width: latest?.width ?? 0,
                 height: latest?.height ?? 0,
-                status: FrameStatus.noChange.rawValue,
+                status: FrameStatus.static.rawValue,
                 diffRatio: 0.0,
                 timestampsMs: latest.map { [$0.timestampMs] } ?? []
             )

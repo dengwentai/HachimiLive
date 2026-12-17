@@ -126,7 +126,6 @@ type Orchestrator struct {
 
 	lastAXHash [32]byte
 	hasAXHash  bool
-	deadClicks deadClickTracker
 	wrongClick wrongClickAllowance
 
 	thinkStart         time.Time
@@ -244,7 +243,6 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	o.pending = nil
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
-	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	o.state = StateThinking
 	o.thinkStart = time.Now()
@@ -293,7 +291,6 @@ func (o *Orchestrator) Steer(instruction string) error {
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
 	o.axCache.Invalidate()
-	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	o.state = StateThinking
 	o.thinkStart = time.Now()
@@ -506,7 +503,6 @@ func (o *Orchestrator) StopTask() {
 	o.hasActiveTask = false
 	o.guard.Reset()
 	o.hasAXHash = false
-	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	o.state = StateIdle
 	ev := o.snapshotEventLocked("stopped")
@@ -537,7 +533,6 @@ func (o *Orchestrator) ClearSession() {
 	o.lastFrameSentAt = time.Time{}
 	o.hasAXHash = false
 	o.axCache.Invalidate()
-	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	o.lastPromptTokens = 0
 	o.lastCachedTokens = 0
@@ -663,7 +658,6 @@ func (o *Orchestrator) ResumeFromHuman() {
 	o.guard.Reset()
 	o.hasAXHash = false
 	o.axCache.Invalidate()
-	o.deadClicks.Reset()
 	o.wrongClick.Clear()
 	if o.session != nil {
 		o.state = StateWatching
@@ -725,9 +719,6 @@ func (o *Orchestrator) HandleWatchEvent(frame FrameBundle) {
 		o.screenW = frame.Width
 		o.screenH = frame.Height
 		o.mu.Unlock()
-	}
-	if frame.Status == FrameNoChange {
-		return
 	}
 	jpeg := latestFrameBytes(frame)
 	if len(jpeg) == 0 {
@@ -1058,7 +1049,6 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 				o.guard.AddConstraint(text)
 			}
 			o.memory.Record("user", text)
-			o.deadClicks.Reset()
 			o.wrongClick.Clear()
 			voiceUserEv := o.snapshotEventLocked("voice_user")
 			voiceUserEv.TranscriptRole = "user"
@@ -1357,13 +1347,17 @@ func (o *Orchestrator) executeToolBatch(
 	}
 
 	if dec.kind == toolKindActions || dec.kind == toolKindBatch {
-		if refused := o.applySemanticAndDeadClickGuards(ctx, &dec, screenW); refused != nil {
+		if refused := o.applySemanticClickGuard(ctx, &dec, screenW); refused != nil {
 			o.mu.Lock()
 			o.guard.OnStepOutcome(true)
 			o.mu.Unlock()
 			frame, _ := o.captureFrame(ctx, "latest", nil)
 			jpegs := nonEmptyFrames(frame)
-			resp := o.buildResponseMap(ctx, sessGen, refused, FrameNoChange, true)
+			status := frame.Status
+			if status == "" {
+				status = FrameStatic
+			}
+			resp := o.buildResponseMap(ctx, sessGen, refused, status, true)
 			o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 			return
 		}
@@ -1521,15 +1515,12 @@ func (o *Orchestrator) executeToolBatch(
 		}
 		o.mu.Lock()
 		o.guard.OnStepOutcome(false)
-		if frame.Status != FrameNoChange {
-			o.axCache.Invalidate()
-		}
+		o.axCache.Invalidate()
 		o.mu.Unlock()
-		includeAX := frame.Status != FrameNoChange
 		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
 			"ok":        true,
 			"waited_ms": dec.waitMs,
-		}, frame.Status, includeAX)
+		}, frame.Status, true)
 		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateWatching, nil)
 
 	case toolKindAskUser:
@@ -1691,44 +1682,18 @@ func (o *Orchestrator) runDriverChunkTool(
 		fields["error"] = err.Error()
 	}
 
-	effectiveFrame := frame
-	if effectiveFrame.Status == FrameNoChange && effectiveFrame.DiffRatio > 0 {
-		effectiveFrame.Status = FrameStatic
-	}
-	changed := effectiveFrame.Status != FrameNoChange
-	axPressSucceeded := strings.EqualFold(res.LayerUsed, "AX") && err == nil && res.ExecutedCount > 0
 	o.mu.Lock()
-	o.guard.OnStepOutcome(err != nil || (!changed && !axPressSucceeded))
-	if changed || axPressSucceeded {
-		o.axCache.Invalidate()
-	}
+	o.guard.OnStepOutcome(err != nil)
+	o.axCache.Invalidate()
+	o.wrongClick.Clear()
 	o.mu.Unlock()
-	o.recordChunkClickOutcome(dec.actions, changed || axPressSucceeded)
 
-	includeAX := changed || axPressSucceeded
-	resp := o.buildResponseMap(ctx, sessGen, fields, effectiveFrame.Status, includeAX)
-	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, effectiveFrame, jpegs, resp, StateThinking, nil)
+	resp := o.buildResponseMap(ctx, sessGen, fields, frame.Status, true)
+	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 }
 
-func (o *Orchestrator) applySemanticAndDeadClickGuards(ctx context.Context, dec *decodedTool, screenW int) map[string]any {
-	if len(dec.actions) == 0 {
-		return nil
-	}
-
-	if lastClick, ok := pureClickBatchTarget(dec.actions); ok {
-		o.mu.Lock()
-		refuseDead := o.deadClicks.ShouldRefuse(lastClick.X, lastClick.Y)
-		o.mu.Unlock()
-		if refuseDead {
-			return map[string]any{
-				"ok":         false,
-				"dead_click": true,
-				"error":      "refused: the last two clicks at this exact spot produced NO_CHANGE; inspect the newest frame and choose a different target or action",
-			}
-		}
-	}
-
-	if o.driver == nil {
+func (o *Orchestrator) applySemanticClickGuard(ctx context.Context, dec *decodedTool, screenW int) map[string]any {
+	if len(dec.actions) == 0 || o.driver == nil {
 		return nil
 	}
 
@@ -1805,31 +1770,6 @@ func (o *Orchestrator) applySemanticAndDeadClickGuards(ctx context.Context, dec 
 		dec.cursorX, dec.cursorY, dec.hasCursor = lastCursorFromActions(dec.actions)
 	}
 	return nil
-}
-
-func (o *Orchestrator) recordChunkClickOutcome(actions []Action, changed bool) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if changed {
-		o.deadClicks.Reset()
-		o.wrongClick.Clear()
-		return
-	}
-	if lastClick, ok := pureClickBatchTarget(actions); ok {
-		o.deadClicks.RecordOutcome(lastClick.X, lastClick.Y, false)
-	}
-}
-
-func pureClickBatchTarget(actions []Action) (Action, bool) {
-	if len(actions) == 0 {
-		return Action{}, false
-	}
-	for _, act := range actions {
-		if !isClickActionVerb(act.A) {
-			return Action{}, false
-		}
-	}
-	return actions[len(actions)-1], true
 }
 
 func isClickActionVerb(verb string) bool {

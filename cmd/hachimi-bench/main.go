@@ -132,7 +132,6 @@ type TaskResult struct {
 	AudioBytesOut    int           `json:"audio_bytes_out"`
 	ActionLines      []string      `json:"action_lines,omitempty"`
 	Notes            []string      `json:"notes,omitempty"`
-	NoChangeCount    int           `json:"no_change_count"`
 	ParseEmptyCount  int           `json:"parse_empty_count"`
 	HighRiskCount    int           `json:"high_risk_count"`
 	GameMoves        int           `json:"game_moves,omitempty"`
@@ -158,7 +157,6 @@ type OverallSummary struct {
 	P90TurnLatencyMs     float64             `json:"p90_turn_latency_ms"`
 	MeanTurnLatencyMs    float64             `json:"mean_turn_latency_ms"`
 	EffectiveActionsPerS float64             `json:"effective_actions_per_sec"`
-	NoChangeCount        int                 `json:"no_change_count"`
 	ParseEmptyCount      int                 `json:"parse_empty_count"`
 	HighRiskCount        int                 `json:"high_risk_count"`
 	DynamicCount         int                 `json:"dynamic_count"`
@@ -1320,7 +1318,6 @@ func buildTaskResult(
 		responseTok     int
 		videoFrames     int
 		audioBytesOut   int
-		noChangeCount   int
 		parseEmptyCount int
 		turnHighRisk    int
 		actionLines     []string
@@ -1347,9 +1344,6 @@ func buildTaskResult(
 		}
 		if tr.Note != "" {
 			notes = append(notes, tr.Note)
-		}
-		if tr.PostFrameStatus == core.FrameNoChange {
-			noChangeCount++
 		}
 		if tr.ActionLine == "" && tr.ModelErr == "" && len(tr.ParsedActions) == 0 {
 			parseEmptyCount++
@@ -1382,7 +1376,6 @@ func buildTaskResult(
 		AudioBytesOut:   audioBytesOut,
 		ActionLines:     actionLines,
 		Notes:           notes,
-		NoChangeCount:   noChangeCount,
 		ParseEmptyCount: parseEmptyCount,
 		HighRiskCount:   highRiskCount,
 		ExpectAsk:       task.ExpectAsk,
@@ -1462,7 +1455,6 @@ func computeSummary(results []TaskResult, totalWallMs int64, runs int) OverallSu
 
 	for _, r := range results {
 		summary.TotalTurns += r.Turns
-		summary.NoChangeCount += r.NoChangeCount
 		summary.ParseEmptyCount += r.ParseEmptyCount
 		summary.HighRiskCount += r.HighRiskCount
 		summary.TotalPromptTokens += r.PromptTokens
@@ -1627,8 +1619,8 @@ func printSummaryTable(results []TaskResult, summary OverallSummary) {
 	fmt.Printf("Tokens & Live Channels:  PromptTok=%d  RespTok=%d  EffTok/Pass=%.0f  VideoFrames=%d  AudioBytesLeaked=%d\n",
 		summary.TotalPromptTokens, summary.TotalResponseTokens, summary.EffTokensPerPass,
 		summary.TotalVideoFrames, summary.TotalAudioBytesOut)
-	fmt.Printf("Signals:                 NoChange=%d  ParseEmpty=%d  BatchAbort=%d  Dynamic=%d\n",
-		summary.NoChangeCount, summary.ParseEmptyCount, summary.BatchAbortCount,
+	fmt.Printf("Signals:                 ParseEmpty=%d  BatchAbort=%d  Dynamic=%d\n",
+		summary.ParseEmptyCount, summary.BatchAbortCount,
 		summary.DynamicCount)
 	if len(summary.FailureBuckets) > 0 {
 		fmt.Printf("Failure Taxonomy:        %v\n", summary.FailureBuckets)

@@ -416,9 +416,6 @@ func formatScreenUpdateTrigger(responses []core.LiveToolResponse) string {
 				hints = append(hints, "not_clicked")
 			}
 		}
-		if dead, ok := r.Response["dead_click"].(bool); ok && dead {
-			hints = append(hints, "dead_click_refused")
-		}
 		if reason, ok := r.Response["aborted_reason"].(string); ok && reason != "" {
 			hints = append(hints, "aborted="+reason)
 		}

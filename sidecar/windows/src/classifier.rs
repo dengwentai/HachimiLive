@@ -18,7 +18,6 @@ pub const RING_MAX_AGE_MS: i64 = 2_000;
 pub enum FrameStatus {
     Static,
     Dynamic,
-    NoChange,
     ZoomCrop,
 }
 
@@ -27,7 +26,6 @@ impl FrameStatus {
         match self {
             FrameStatus::Static => "STATIC",
             FrameStatus::Dynamic => "DYNAMIC",
-            FrameStatus::NoChange => "NO_CHANGE",
             FrameStatus::ZoomCrop => "ZOOM_CROP",
         }
     }
@@ -296,7 +294,7 @@ pub fn classify<T: Clone>(
 ) -> Classification<T> {
     if window.is_empty() {
         return Classification {
-            status: FrameStatus::NoChange,
+            status: FrameStatus::Static,
             diff_ratio: 0.0,
             selected: vec![baseline.clone()],
         };
@@ -326,7 +324,7 @@ pub fn classify<T: Clone>(
 
     if max_base_diff < ACTIVE_THRESHOLD && max_step_diff < ACTIVE_THRESHOLD {
         return Classification {
-            status: FrameStatus::NoChange,
+            status: FrameStatus::Static,
             diff_ratio: final_diff,
             selected: vec![latest.clone()],
         };
@@ -365,14 +363,6 @@ pub fn classify<T: Clone>(
         };
     }
 
-    if final_diff < ACTIVE_THRESHOLD {
-        return Classification {
-            status: FrameStatus::NoChange,
-            diff_ratio: final_diff,
-            selected: vec![latest.clone()],
-        };
-    }
-
     Classification {
         status: FrameStatus::Static,
         diff_ratio: final_diff,
@@ -396,7 +386,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_no_change_even_with_blinking_caret() {
+    fn detects_static_even_with_blinking_caret() {
         let base = solid_frame(1, 1000, 200);
         let mut window = Vec::new();
         for i in 0..6 {
@@ -407,12 +397,12 @@ mod tests {
             window.push(f);
         }
         let res = classify(&base, &window);
-        assert_eq!(res.status, FrameStatus::NoChange);
+        assert_eq!(res.status, FrameStatus::Static);
         assert_eq!(res.selected.len(), 1);
     }
 
     #[test]
-    fn focus_flicker_reverting_to_baseline_classifies_as_no_change() {
+    fn focus_flicker_reverting_to_baseline_classifies_as_static() {
         let base = solid_frame(1, 1000, 200);
         let mut flicker = solid_frame(2, 1030, 200);
         for i in 0..6 {
@@ -425,7 +415,7 @@ mod tests {
             solid_frame(5, 1120, 200),
         ];
         let res = classify(&base, &window);
-        assert_eq!(res.status, FrameStatus::NoChange);
+        assert_eq!(res.status, FrameStatus::Static);
         assert_eq!(res.diff_ratio, 0.0);
         assert_eq!(res.selected.len(), 1);
     }
@@ -464,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn spike_and_revert_falls_back_to_no_change_single_frame() {
+    fn spike_and_revert_falls_back_to_static_single_frame() {
         let base = solid_frame(1, 1000, 100);
         let window = vec![
             solid_frame(2, 1040, 220),
@@ -473,7 +463,7 @@ mod tests {
             solid_frame(5, 1160, 100),
         ];
         let res = classify(&base, &window);
-        assert_eq!(res.status, FrameStatus::NoChange);
+        assert_eq!(res.status, FrameStatus::Static);
         assert_eq!(res.selected.len(), 1);
         assert_eq!(res.selected[0].seq, 5);
     }

@@ -7,7 +7,6 @@ type FrameStatus string
 const (
 	FrameStatic   FrameStatus = "STATIC"
 	FrameDynamic  FrameStatus = "DYNAMIC"
-	FrameNoChange FrameStatus = "NO_CHANGE"
 	FrameZoomCrop FrameStatus = "ZOOM_CROP"
 )
 

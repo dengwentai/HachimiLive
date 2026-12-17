@@ -1078,7 +1078,6 @@ public struct AgentCursorEvent: Codable, Sendable, Equatable {
 public enum FrameStatus: String, Codable, Sendable, Equatable {
     case `static` = "STATIC"
     case dynamic = "DYNAMIC"
-    case noChange = "NO_CHANGE"
     case zoomCrop = "ZOOM_CROP"
 }
 
@@ -1367,7 +1366,7 @@ public struct FrameStateClassifier: Sendable {
     ) -> ClassificationResult<Payload> {
         guard let latest = window.last else {
             return ClassificationResult(
-                status: .noChange,
+                status: .static,
                 selectedFrames: [baseline],
                 diffRatio: 0.0,
                 timestampsMs: [baseline.timestampMs]
@@ -1398,12 +1397,13 @@ public struct FrameStateClassifier: Sendable {
             }
         }
 
+        let finalDiff = baselineDiffs.last ?? peakBaselineDiff
         let peakStepDiff = stepDiffs.max() ?? 0.0
         if onsetIndex == nil && peakStepDiff < activeThreshold {
             return ClassificationResult(
-                status: .noChange,
+                status: .static,
                 selectedFrames: [latest],
-                diffRatio: peakBaselineDiff,
+                diffRatio: finalDiff,
                 timestampsMs: [latest.timestampMs]
             )
         }
@@ -1419,16 +1419,6 @@ public struct FrameStateClassifier: Sendable {
                 selectedFrames: selected,
                 diffRatio: tailSteps.last ?? peakStepDiff,
                 timestampsMs: selected.map(\.timestampMs)
-            )
-        }
-
-        let finalDiff = baselineDiffs.last ?? peakBaselineDiff
-        if finalDiff < activeThreshold {
-            return ClassificationResult(
-                status: .noChange,
-                selectedFrames: [latest],
-                diffRatio: finalDiff,
-                timestampsMs: [latest.timestampMs]
             )
         }
 
