@@ -955,6 +955,10 @@ func (o *Orchestrator) ensureInitialWatchFrame(ctx context.Context, sess LiveSes
 		o.mu.Unlock()
 		return nil
 	}
+	if o.hasWatchHash && o.lastWatchHash == sum {
+		o.mu.Unlock()
+		return nil
+	}
 	o.lastWatchTime = time.Now()
 	o.lastWatchHash = sum
 	o.hasWatchHash = true
@@ -1211,7 +1215,7 @@ func (o *Orchestrator) dispatchToolCalls(sess LiveSession, sessGen uint64, calls
 		return
 	}
 
-	if o.state == StateIdle && !o.hasActiveTask {
+	if !o.hasActiveTask && (o.state == StateIdle || isStandbyNoOpTool(calls[0].Name)) {
 		o.mu.Unlock()
 		resps := make([]LiveToolResponse, len(calls))
 		for i, c := range calls {
@@ -2281,6 +2285,15 @@ func (o *Orchestrator) emitError(msg string) {
 func (o *Orchestrator) deliverEvent(ev OrchestratorEvent) {
 	if o.onEvent != nil {
 		o.onEvent(ev)
+	}
+}
+
+func isStandbyNoOpTool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "wait_screen", "wait", "done":
+		return true
+	default:
+		return false
 	}
 }
 

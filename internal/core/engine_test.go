@@ -1707,5 +1707,137 @@ func TestCheckedClickHitSkipsAXSnapshotFetch(t *testing.T) {
 	}
 }
 
+func TestStandbyWaitScreenAndDoneAreIgnoredWithoutActiveTask(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.captureJPEG = []byte("standby-desktop-frame")
+	collector := newEventCollector()
+
+	cfg := DefaultLiveConfig()
+	cfg.Mode = LiveModeVoice
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	defer orch.Close()
+
+	orch.WarmStart()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for (orch.State() != StateWatching || !orch.LiveConnected()) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if orch.State() != StateWatching || !orch.LiveConnected() {
+		t.Fatalf("WarmStart failed to enter StateWatching: state=%s connected=%v", orch.State(), orch.LiveConnected())
+	}
+
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial warm video frame", func(s *fakeLiveSession) bool { return len(s.videos) == 1 })
+
+	orch.mu.Lock()
+	orch.lastWatchTime = time.Now().Add(-5 * time.Second)
+	orch.mu.Unlock()
+
+	if err := orch.StartVoiceStream(); err != nil {
+		t.Fatalf("StartVoiceStream: %v", err)
+	}
+	sess.mu.Lock()
+	videoCount := len(sess.videos)
+	sess.mu.Unlock()
+	if videoCount != 1 {
+		t.Fatalf("StartVoiceStream sent duplicate identical video frame: got %d videos, want 1", videoCount)
+	}
+
+	standbyCalls := []LiveToolCall{
+		{ID: "standby-wait-1", Name: "wait_screen", Args: map[string]any{"think": "waiting for user", "ms": 1000}},
+		{ID: "standby-wait-2", Name: "wait", Args: map[string]any{"ms": 500}},
+		{ID: "standby-done-1", Name: "done", Args: map[string]any{"think": "nothing to do", "summary": "nothing"}},
+	}
+	for i, call := range standbyCalls {
+		sess.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{call},
+		}
+		wantResps := i + 1
+		sess.waitFor(t, "standby skipped response "+call.ID, func(s *fakeLiveSession) bool { return len(s.toolResps) == wantResps })
+
+		sess.mu.Lock()
+		resps := append([]LiveToolResponse(nil), sess.toolResps[i]...)
+		sess.mu.Unlock()
+		if len(resps) != 1 {
+			t.Fatalf("%s: expected 1 tool response, got %d: %+v", call.ID, len(resps), resps)
+		}
+		if resps[0].Response["skipped"] != "no_active_task" {
+			t.Fatalf("%s: response = %+v, want skipped=no_active_task", call.ID, resps[0].Response)
+		}
+		if len(resps[0].JPEGs) != 0 {
+			t.Fatalf("%s: expected 0 JPEGs on standby skip, got %d", call.ID, len(resps[0].JPEGs))
+		}
+	}
+
+	if orch.HasActiveTask() {
+		t.Fatal("HasActiveTask() = true after standby wait_screen/done, want false")
+	}
+	if got := orch.ActiveTaskSummary(); got != "" {
+		t.Fatalf("ActiveTaskSummary() = %q after standby tools, want empty", got)
+	}
+	if got := orch.State(); got != StateWatching {
+		t.Fatalf("State() = %s after standby tools, want %s", got, StateWatching)
+	}
+
+	collector.mu.Lock()
+	for _, ev := range collector.events {
+		switch ev.Type {
+		case "thought", "action_parsed", "executing", "chunk_done", "done":
+			collector.mu.Unlock()
+			t.Fatalf("unexpected task event emitted during standby: %+v", ev)
+		}
+	}
+	collector.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		InputTranscription: "Click the submit button and wait",
+		ToolCalls: []LiveToolCall{{
+			ID:   "real-click-1",
+			Name: "click",
+			Args: map[string]any{"x": 500, "y": 500},
+		}},
+	}
+	wantAfterClick := len(standbyCalls) + 1
+	sess.waitFor(t, "real click tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == wantAfterClick })
+	chunkDone := collector.waitForCount(t, "chunk_done", 1)
+	if chunkDone[0].Turn != 1 {
+		t.Fatalf("first real tool call Turn = %d, want 1", chunkDone[0].Turn)
+	}
+	if !orch.HasActiveTask() {
+		t.Fatal("HasActiveTask() = false after real instruction, want true")
+	}
+	if got := orch.ActiveTaskSummary(); got != "Click the submit button and wait" {
+		t.Fatalf("ActiveTaskSummary() = %q, want %q", got, "Click the submit button and wait")
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "real-wait-2",
+			Name: "wait_screen",
+			Args: map[string]any{"ms": 10},
+		}},
+	}
+	wantAfterWait := wantAfterClick + 1
+	sess.waitFor(t, "active task wait_screen tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == wantAfterWait })
+	chunkDone = collector.waitForCount(t, "chunk_done", 2)
+	if chunkDone[1].Turn != 2 {
+		t.Fatalf("active wait_screen Turn = %d, want 2", chunkDone[1].Turn)
+	}
+	sess.mu.Lock()
+	waitResp := sess.toolResps[wantAfterWait-1][0]
+	sess.mu.Unlock()
+	if waitResp.Response["ok"] != true {
+		t.Fatalf("active wait_screen response = %+v, want ok=true", waitResp.Response)
+	}
+	if _, skipped := waitResp.Response["skipped"]; skipped {
+		t.Fatalf("active wait_screen must not be skipped: %+v", waitResp.Response)
+	}
+	if len(waitResp.JPEGs) != 1 {
+		t.Fatalf("active wait_screen expected 1 JPEG, got %d", len(waitResp.JPEGs))
+	}
+}
+
 
 

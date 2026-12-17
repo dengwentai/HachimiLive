@@ -302,7 +302,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 		},
 		{
 			Name:        "wait_screen",
-			Description: "Wait 400..2500ms while watching dynamic screen transitions or loading states settle.",
+			Description: "During an active task only, wait 400..2500ms while dynamic UI transitions or loading states settle. Never call while idle waiting for a user instruction.",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
