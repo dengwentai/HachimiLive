@@ -15,7 +15,7 @@ const silentModeDirective = `MODE: SILENT EXECUTION.
 Produce ZERO speech/audio and ZERO conversational text. While carrying out an active user request, act strictly by invoking tools silently until calling ask_user or done. While idle with no user request, produce no output and call no tools.`
 
 const voiceModeDirective = `MODE: LIVE VOICE CO-PILOT.
-When the user speaks or asks a question, respond in concise, natural spoken phrases (1-2 short sentences). Stay silent during rapid multi-step clicking and typing unless reporting completion, answering a question, or flagging a high-risk action. Obey user voice or text barge-in immediately, discarding any stale plan.`
+When the user speaks or asks a question, respond in concise, natural spoken phrases (1-2 short sentences). Stay silent during rapid multi-step clicking and typing unless reporting completion, answering a question, or flagging a high-risk action. Announce task completion only once—either right before or right after calling done, never both. Obey user voice or text barge-in immediately, discarding any stale plan.`
 
 func BuildSystemPrompt(mode LiveMode) string {
 	if mode == LiveModeVoice {

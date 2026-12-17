@@ -250,7 +250,7 @@ func matchWindowTarget(target string, wins []WindowSummary) (WindowSummary, bool
 	return bestWin, true
 }
 
-func pickLaunchedWindow(target, launchedName string, existingIDs map[uint32]bool, polled []WindowSummary) (WindowSummary, bool) {
+func pickLaunchedWindow(target, launchedName string, existingIDs map[uint32]bool, excludeID uint32, polled []WindowSummary) (WindowSummary, bool) {
 	aliases, _ := expandTargetAliases(target)
 	if ln := strings.TrimSpace(launchedName); ln != "" {
 		moreAliases, _ := expandTargetAliases(ln)
@@ -275,7 +275,7 @@ func pickLaunchedWindow(target, launchedName string, existingIDs map[uint32]bool
 	var newCandidates []WindowSummary
 
 	for _, w := range polled {
-		if existingIDs[w.WindowID] {
+		if existingIDs[w.WindowID] || (excludeID != 0 && w.WindowID == excludeID) {
 			continue
 		}
 		appNorm := normalizeAppKey(w.AppName)
@@ -294,6 +294,16 @@ func pickLaunchedWindow(target, launchedName string, existingIDs map[uint32]bool
 	}
 	if len(newCandidates) == 1 {
 		return newCandidates[0], true
+	}
+
+	if excludeID != 0 {
+		filtered := make([]WindowSummary, 0, len(polled))
+		for _, w := range polled {
+			if w.WindowID != excludeID {
+				filtered = append(filtered, w)
+			}
+		}
+		return matchWindowTarget(target, filtered)
 	}
 
 	return matchWindowTarget(target, polled)
@@ -379,6 +389,8 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 		settleDelay = 0
 	}
 
+	var failedWindowID uint32
+	var priorMoveErr error
 	if match, found := matchWindowTarget(trimmed, wins); found {
 		moveCtx, moveCancel := context.WithTimeout(ctx, 8*time.Second)
 		moveErr := wc.MoveWindowToVirtual(moveCtx, match.WindowID)
@@ -386,38 +398,35 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 		if ctx.Err() != nil {
 			return FrameBundle{}, nil
 		}
-		if moveErr != nil {
+		if moveErr == nil {
+			if settleDelay > 0 && !sleepWithContext(ctx, settleDelay) {
+				return FrameBundle{}, nil
+			}
+			refreshed, _ := wc.ListWindowSummaries(ctx)
+			if len(refreshed) == 0 {
+				match.OnVirtualDisplay = true
+				refreshed = []WindowSummary{match}
+			}
 			frame, _ := o.captureFrame(ctx, "latest", nil)
+			if frame.Status == "" {
+				frame.Status = FrameStatic
+			}
+			status := "moved"
+			if match.OnVirtualDisplay {
+				status = "focused"
+			}
 			return frame, map[string]any{
-				"ok":    false,
-				"error": fmt.Sprintf("move_window_failed: %v", moveErr),
+				"ok":              true,
+				"status":          status,
+				"window_id":       match.WindowID,
+				"app_name":        match.AppName,
+				"title":           match.Title,
+				"window_summary":  windowDisplayLabel(match, trimmed),
+				"virtual_windows": summarizeVirtualWindows(refreshed),
 			}
 		}
-		if settleDelay > 0 && !sleepWithContext(ctx, settleDelay) {
-			return FrameBundle{}, nil
-		}
-		refreshed, _ := wc.ListWindowSummaries(ctx)
-		if len(refreshed) == 0 {
-			match.OnVirtualDisplay = true
-			refreshed = []WindowSummary{match}
-		}
-		frame, _ := o.captureFrame(ctx, "latest", nil)
-		if frame.Status == "" {
-			frame.Status = FrameStatic
-		}
-		status := "moved"
-		if match.OnVirtualDisplay {
-			status = "focused"
-		}
-		return frame, map[string]any{
-			"ok":              true,
-			"status":          status,
-			"window_id":       match.WindowID,
-			"app_name":        match.AppName,
-			"title":           match.Title,
-			"window_summary":  windowDisplayLabel(match, trimmed),
-			"virtual_windows": summarizeVirtualWindows(refreshed),
-		}
+		failedWindowID = match.WindowID
+		priorMoveErr = moveErr
 	}
 
 	existingIDs := make(map[uint32]bool, len(wins))
@@ -439,9 +448,13 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 	}
 	if launchErr != nil {
 		frame, _ := o.captureFrame(ctx, "latest", nil)
+		errMsg := fmt.Sprintf("launch_failed: %v", launchErr)
+		if priorMoveErr != nil {
+			errMsg = fmt.Sprintf("move_window_failed: %v; fallback_%s", priorMoveErr, errMsg)
+		}
 		return frame, map[string]any{
 			"ok":    false,
-			"error": fmt.Sprintf("launch_failed: %v", launchErr),
+			"error": errMsg,
 		}
 	}
 
@@ -456,7 +469,7 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 			return FrameBundle{}, nil
 		}
 		if pollErr == nil {
-			if w, ok := pickLaunchedWindow(trimmed, launchedName, existingIDs, polled); ok {
+			if w, ok := pickLaunchedWindow(trimmed, launchedName, existingIDs, failedWindowID, polled); ok {
 				foundWin = w
 				foundNew = true
 				break
@@ -476,9 +489,13 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 
 	if !foundNew {
 		frame, _ := o.captureFrame(ctx, "latest", nil)
+		errMsg := fmt.Sprintf("window_not_found_within_3.5s: %s", trimmed)
+		if priorMoveErr != nil {
+			errMsg = fmt.Sprintf("move_window_failed: %v; fallback_%s", priorMoveErr, errMsg)
+		}
 		return frame, map[string]any{
 			"ok":    false,
-			"error": fmt.Sprintf("window_not_found_within_3.5s: %s", trimmed),
+			"error": errMsg,
 		}
 	}
 

@@ -183,6 +183,8 @@ type fakeDriver struct {
 	windows         []WindowSummary
 	movedWindows    []uint32
 	launchedApps    []string
+	moveErrByID     map[uint32]error
+	launchWindow    *WindowSummary
 
 	executeHook func(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error)
 	chunkEnter  chan uint64
@@ -285,6 +287,9 @@ func (d *fakeDriver) MoveWindowToVirtual(_ context.Context, windowID uint32) err
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.movedWindows = append(d.movedWindows, windowID)
+	if err := d.moveErrByID[windowID]; err != nil {
+		return err
+	}
 	for i := range d.windows {
 		if d.windows[i].WindowID == windowID {
 			d.windows[i].OnVirtualDisplay = true
@@ -297,6 +302,11 @@ func (d *fakeDriver) LaunchApp(_ context.Context, appName string) (string, error
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.launchedApps = append(d.launchedApps, appName)
+	if d.launchWindow != nil {
+		win := *d.launchWindow
+		d.windows = append(d.windows, win)
+		return win.AppName, nil
+	}
 	d.windows = append(d.windows, WindowSummary{
 		WindowID:         901,
 		AppName:          "Notepad",
@@ -2376,5 +2386,108 @@ func TestFinishToolTurnFencesCallsUntilResponseSent(t *testing.T) {
 	sess.mu.Unlock()
 	if fencedResp.ID != "stale-2" || fencedResp.Response["skipped"] != "fenced_inspect_updated_frame" {
 		t.Fatalf("expected stale-2 to be fenced, got %+v", fencedResp)
+	}
+}
+
+func TestOpenAppFallsBackToLaunchWhenMoveFails(t *testing.T) {
+	drv := newFakeDriver()
+	drv.windows = []WindowSummary{
+		{WindowID: 37196, AppName: "Google Chrome", Title: "Off-Space Tab", OnVirtualDisplay: false},
+	}
+	drv.moveErrByID = map[uint32]error{
+		37196: errors.New("axMoveFailed"),
+	}
+	drv.launchWindow = &WindowSummary{
+		WindowID:         99001,
+		AppName:          "Google Chrome",
+		Title:            "New Tab",
+		OnVirtualDisplay: false,
+	}
+
+	dialer := &fakeLiveDialer{}
+	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeSilent}, nil)
+	orch.openSettleDelay = 0
+	defer orch.Close()
+
+	_, resp := orch.executeOpenApp(context.Background(), "Google Chrome")
+	if resp["ok"] != true || resp["status"] != "launched" || resp["window_id"] != uint32(99001) {
+		t.Fatalf("expected launch fallback onto new window 99001, got %+v", resp)
+	}
+	if len(drv.launchedApps) != 1 || drv.launchedApps[0] != "Google Chrome" {
+		t.Fatalf("expected LaunchApp(\"Google Chrome\"), got %+v", drv.launchedApps)
+	}
+	if len(drv.movedWindows) != 2 || drv.movedWindows[0] != 37196 || drv.movedWindows[1] != 99001 {
+		t.Fatalf("expected move attempts [37196, 99001], got %+v", drv.movedWindows)
+	}
+}
+
+func TestDoneSuppressesDuplicatePostDoneVoiceWhenAlreadySpoken(t *testing.T) {
+	drv := newFakeDriver()
+	dialer := &fakeLiveDialer{}
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeVoice}, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Play a scale"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+
+	sess.eventsCh <- LiveServerEvent{
+		OutputTranscription: "已经为您设置好了。",
+		AudioPCM24k:         []byte{1, 2, 3, 4},
+	}
+	collector.waitForCount(t, "voice_agent", 1)
+	collector.waitForCount(t, "audio_out", 1)
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "done-1",
+			Name: "done",
+			Args: map[string]any{"summary": "已经为您设置好了。"},
+		}},
+	}
+	sess.waitFor(t, "done tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) >= 1 })
+
+	sess.mu.Lock()
+	doneResp := sess.toolResps[0][0].Response
+	sess.mu.Unlock()
+	if doneResp["already_spoken_to_user"] != true || doneResp["do_not_repeat"] != true {
+		t.Fatalf("expected already_spoken_to_user and do_not_repeat in done response, got %+v", doneResp)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		OutputTranscription: "已经为您设置好了。",
+		AudioPCM24k:         []byte{5, 6, 7, 8},
+	}
+	sess.eventsCh <- LiveServerEvent{TurnComplete: true}
+
+	sess.eventsCh <- LiveServerEvent{InputTranscription: "谢谢"}
+	collector.waitForCount(t, "voice_user", 1)
+	sess.eventsCh <- LiveServerEvent{
+		OutputTranscription: "不客气！",
+		AudioPCM24k:         []byte{9, 10},
+	}
+	collector.waitForCount(t, "voice_agent", 2)
+	collector.waitForCount(t, "audio_out", 2)
+
+	collector.mu.Lock()
+	var voiceMsgs []string
+	var audioCount int
+	for _, ev := range collector.events {
+		if ev.Type == "voice_agent" {
+			voiceMsgs = append(voiceMsgs, ev.Message)
+		}
+		if ev.Type == "audio_out" {
+			audioCount++
+		}
+	}
+	collector.mu.Unlock()
+
+	if len(voiceMsgs) != 2 || voiceMsgs[0] != "已经为您设置好了。" || voiceMsgs[1] != "不客气！" {
+		t.Fatalf("unexpected voice_agent transcripts: %+v", voiceMsgs)
+	}
+	if audioCount != 2 {
+		t.Fatalf("expected exactly 2 audio_out events (duplicate post-done suppressed), got %d", audioCount)
 	}
 }

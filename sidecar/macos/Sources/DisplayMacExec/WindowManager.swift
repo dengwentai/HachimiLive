@@ -351,22 +351,24 @@ public final class WindowManager: @unchecked Sendable {
             resolvedWindow = AXWindowBridge.findOffSpaceWindow(pid: target.pid, windowID: target.windowID)
         }
         if resolvedWindow == nil && allowActivateFallback {
-            let activated: Bool = await MainActor.run {
-                guard let app = NSRunningApplication(processIdentifier: target.pid) else { return false }
+            let bundleURL: URL? = await MainActor.run {
+                guard let app = NSRunningApplication(processIdentifier: target.pid) else { return nil }
                 if app.isHidden {
                     _ = app.unhide()
                 }
-                return app.activate()
+                return app.bundleURL
             }
-            if activated {
-                restoreParentFocus = true
-                for _ in 0..<8 {
-                    try? await Task.sleep(for: .milliseconds(50))
-                    if let found = findAXWindow(appElement: appElement, target: target)
-                        ?? AXWindowBridge.findOffSpaceWindow(pid: target.pid, windowID: target.windowID) {
-                        resolvedWindow = found
-                        break
-                    }
+            _ = AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            if let bundleURL {
+                try? await Self.openAppBundle(at: bundleURL, activates: true)
+            }
+            restoreParentFocus = true
+            for _ in 0..<8 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if let found = findAXWindow(appElement: appElement, target: target)
+                    ?? AXWindowBridge.findOffSpaceWindow(pid: target.pid, windowID: target.windowID) {
+                    resolvedWindow = found
+                    break
                 }
             }
         }
@@ -636,18 +638,49 @@ public final class WindowManager: @unchecked Sendable {
             return .failure("application not found: \(trimmed)")
         }
         do {
-            try await Self.openAppBundle(at: matched.url)
+            let bundle = Bundle(url: matched.url)
+            let bundleID = bundle?.bundleIdentifier ?? ""
+            let alreadyRunning = !bundleID.isEmpty && !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+            if alreadyRunning && Self.supportsChromiumNewWindowFlag(bundleID: bundleID),
+               let execURL = bundle?.executableURL {
+                try Self.spawnNewWindowProcess(executableURL: execURL, arguments: ["--new-window"])
+            } else {
+                try await Self.openAppBundle(at: matched.url, activates: alreadyRunning)
+            }
             return .success(matched.displayName)
         } catch {
             return .failure("failed to launch \(matched.displayName): \(error.localizedDescription)")
         }
     }
 
+    private static let chromiumBundleIDs: Set<String> = [
+        "com.google.Chrome",
+        "com.google.Chrome.canary",
+        "com.google.Chrome.beta",
+        "com.microsoft.edgemac",
+        "com.brave.Browser",
+        "org.chromium.Chromium",
+        "company.thebrowser.Browser",
+    ]
+
+    private static func supportsChromiumNewWindowFlag(bundleID: String) -> Bool {
+        chromiumBundleIDs.contains(bundleID)
+    }
+
+    private static func spawnNewWindowProcess(executableURL: URL, arguments: [String]) throws {
+        let proc = Process()
+        proc.executableURL = executableURL
+        proc.arguments = arguments
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+    }
+
     @MainActor
-    private static func openAppBundle(at url: URL) async throws {
+    private static func openAppBundle(at url: URL, activates: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
+            config.activates = activates
             NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
                 if let error {
                     continuation.resume(throwing: error)
@@ -910,9 +943,15 @@ public final class WindowManager: @unchecked Sendable {
             return false
         }
         let wasMain = (readAXBool(axWindow, attribute: kAXMainAttribute) == true)
+        let wasFocused = (readAXBool(axWindow, attribute: kAXFocusedAttribute) == true)
+        if wasMain && wasFocused {
+            return false
+        }
         _ = AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(axWindow, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, axWindow)
         _ = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
-        return !wasMain
+        return true
     }
 
     private func findWindowInfo(windowID: UInt32) -> WindowHit? {

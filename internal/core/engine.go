@@ -133,8 +133,10 @@ type Orchestrator struct {
 	lastPromptTokens   int
 	lastCachedTokens   int
 	lastResponseTokens int
-	turnVideoFrames    int
-	turnAudioBytesOut  int
+	turnVideoFrames       int
+	turnAudioBytesOut     int
+	turnSpokeOutput       bool
+	suppressPostDoneAudio bool
 
 	openSettleDelay time.Duration
 }
@@ -248,6 +250,8 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	o.thinkStart = time.Now()
 	o.turnVideoFrames = 0
 	o.turnAudioBytesOut = 0
+	o.turnSpokeOutput = false
+	o.suppressPostDoneAudio = false
 	if len(jpeg) > 0 {
 		o.recordSentFrameLocked(jpeg)
 	}
@@ -540,6 +544,8 @@ func (o *Orchestrator) ClearSession() {
 	o.lastResponseTokens = 0
 	o.turnVideoFrames = 0
 	o.turnAudioBytesOut = 0
+	o.turnSpokeOutput = false
+	o.suppressPostDoneAudio = false
 	if !o.closed {
 		o.state = StateIdle
 	}
@@ -1043,6 +1049,8 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	if text := strings.TrimSpace(ev.InputTranscription); text != "" {
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
+			o.suppressPostDoneAudio = false
+			o.turnSpokeOutput = false
 			if !o.hasActiveTask || o.guard.Goal() == "" {
 				o.hasActiveTask = true
 				o.guard.Start(text)
@@ -1065,12 +1073,17 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	if text := strings.TrimSpace(ev.OutputTranscription); text != "" {
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
-			o.memory.Record("agent", text)
-			voiceAgentEv := o.snapshotEventLocked("voice_agent")
-			voiceAgentEv.TranscriptRole = "agent"
-			voiceAgentEv.Message = text
-			o.mu.Unlock()
-			o.deliverEvent(voiceAgentEv)
+			if o.suppressPostDoneAudio {
+				o.mu.Unlock()
+			} else {
+				o.turnSpokeOutput = true
+				o.memory.Record("agent", text)
+				voiceAgentEv := o.snapshotEventLocked("voice_agent")
+				voiceAgentEv.TranscriptRole = "agent"
+				voiceAgentEv.Message = text
+				o.mu.Unlock()
+				o.deliverEvent(voiceAgentEv)
+			}
 		} else {
 			o.mu.Unlock()
 		}
@@ -1080,12 +1093,15 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		var audioEv *OrchestratorEvent
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
-			o.turnAudioBytesOut += len(ev.AudioPCM24k)
-			if o.cfg.Mode == LiveModeVoice {
-				e := o.snapshotEventLocked("audio_out")
-				e.AudioPCM24kB64 = base64.StdEncoding.EncodeToString(ev.AudioPCM24k)
-				e.AudioBytesOut = len(ev.AudioPCM24k)
-				audioEv = &e
+			if !o.suppressPostDoneAudio {
+				o.turnAudioBytesOut += len(ev.AudioPCM24k)
+				o.turnSpokeOutput = true
+				if o.cfg.Mode == LiveModeVoice {
+					e := o.snapshotEventLocked("audio_out")
+					e.AudioPCM24kB64 = base64.StdEncoding.EncodeToString(ev.AudioPCM24k)
+					e.AudioBytesOut = len(ev.AudioPCM24k)
+					audioEv = &e
+				}
 			}
 		}
 		o.mu.Unlock()
@@ -1098,6 +1114,7 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		var intEv *OrchestratorEvent
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
+			o.suppressPostDoneAudio = false
 			e := o.snapshotEventLocked("audio_interrupted")
 			intEv = &e
 		}
@@ -1117,6 +1134,8 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		shouldGoAwayReconnect := false
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
+			o.suppressPostDoneAudio = false
+			o.turnSpokeOutput = false
 			if o.hasActiveTask &&
 				o.state != StateActing &&
 				o.state != StateAwaitingApproval &&
@@ -1545,8 +1564,18 @@ func (o *Orchestrator) executeToolBatch(
 			o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 			return
 		}
+		o.mu.Lock()
+		alreadySpoke := o.turnSpokeOutput || o.turnAudioBytesOut > 0
+		if alreadySpoke && o.cfg.Mode == LiveModeVoice {
+			o.suppressPostDoneAudio = true
+		}
+		o.mu.Unlock()
 		resp := map[string]any{
 			"ok": true,
+		}
+		if alreadySpoke {
+			resp["already_spoken_to_user"] = true
+			resp["do_not_repeat"] = true
 		}
 		postEv := &OrchestratorEvent{
 			Type:       "done",
@@ -1929,6 +1958,7 @@ func (o *Orchestrator) finishToolTurn(
 	o.lastResponseTokens = 0
 	o.turnVideoFrames = 0
 	o.turnAudioBytesOut = 0
+	o.turnSpokeOutput = false
 	o.mu.Unlock()
 
 	responses := make([]LiveToolResponse, 0, 1+len(dec.speculativeCalls)+len(extras))

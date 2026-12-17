@@ -240,8 +240,8 @@ public final class HybridExecutor: @unchecked Sendable {
 
         if activateParent {
             let pid = parentPID
-            DispatchQueue.main.async {
-                _ = NSRunningApplication(processIdentifier: pid)?.activate()
+            Task { [weak self] in
+                _ = await self?.ensureAppFrontmost(pid: pid, preferAX: true)
             }
         }
 
@@ -564,8 +564,17 @@ public final class HybridExecutor: @unchecked Sendable {
         }
         let savedChunkCursor = CGEvent(source: nil)?.location
         var usedForegroundCG = false
+        var usedPointerCG = false
+        var cursorRestored = false
         var lastActionWasHover = false
         var keepForegroundForMenu = false
+        defer {
+            if usedPointerCG && !cursorRestored && !lastActionWasHover, let savedChunkCursor {
+                beginSyntheticInjection()
+                warpCursorTo(sanitizePhysicalCursor(savedChunkCursor))
+                endSyntheticInjection()
+            }
+        }
 
         let baseline = try await frameStream.captureLatestOrScreenshot()
         let isStandaloneWait = params.actions.count == 1
@@ -657,6 +666,9 @@ public final class HybridExecutor: @unchecked Sendable {
                 if let outcome {
                     if outcome.layer == .cg {
                         usedForegroundCG = true
+                        if !isKeyboardOrWait {
+                            usedPointerCG = true
+                        }
                     }
                     if outcome.keepForeground {
                         keepForegroundForMenu = true
@@ -686,6 +698,12 @@ public final class HybridExecutor: @unchecked Sendable {
         }
 
         if params.skipSettle && !isStandaloneWait {
+            if usedPointerCG && !lastActionWasHover, let savedChunkCursor {
+                cursorRestored = true
+                beginSyntheticInjection()
+                warpCursorTo(sanitizePhysicalCursor(savedChunkCursor))
+                endSyntheticInjection()
+            }
             let latest = frameStream.latestFrame() ?? baseline
             let d = classifier.diffRatio(effectiveBaseline.grid, latest.grid)
             if abortedReason == nil && params.abortDiffThreshold > 0.0 && d > params.abortDiffThreshold {
@@ -708,18 +726,28 @@ public final class HybridExecutor: @unchecked Sendable {
 
         let deferRestoreForHover = usedForegroundCG && lastActionWasHover
         let usedCursorCG = deferRestoreForHover
+        let restoreCursor: CGPoint? = (usedPointerCG && !deferRestoreForHover) ? savedChunkCursor : nil
         let hadPendingRestore = (!params.skipSettle && savedFrontPID != nil && savedFrontPID != currentFrontPID)
-        if (usedForegroundCG || hadPendingRestore) && !deferRestoreForHover && !keepForegroundForMenu {
+        if (usedForegroundCG || hadPendingRestore || restoreCursor != nil) && !deferRestoreForHover && !keepForegroundForMenu {
             let (_, lastFocusMs) = lock.withLock { (lastHumanEventMs, lastHumanFocusActionMs) }
             let restoreFront = HumanInputPolicy.shouldRestoreForeground(
                 chunkStartMs: chunkStartMs,
                 lastHumanFocusActionMs: lastFocusMs
             )
+            if restoreCursor != nil {
+                cursorRestored = true
+            }
             await restoreForegroundState(
-                cursor: nil,
+                cursor: restoreCursor,
                 frontPID: restoreFront ? savedFrontPID : nil,
-                waitForFocusSettle: true
+                drainUsec: 0,
+                waitForFocusSettle: restoreFront && savedFrontPID != nil
             )
+        } else if let restoreCursor {
+            cursorRestored = true
+            beginSyntheticInjection()
+            warpCursorTo(sanitizePhysicalCursor(restoreCursor))
+            endSyntheticInjection()
         }
 
         var finalWindow: [CapturedFrame]
@@ -792,6 +820,9 @@ public final class HybridExecutor: @unchecked Sendable {
                             chunkStartMs: chunkStartMs,
                             lastHumanFocusActionMs: lastFocusMs
                         )
+                        if restoreCursor {
+                            cursorRestored = true
+                        }
                         await restoreForegroundState(
                             cursor: restoreCursor ? savedChunkCursor : nil,
                             frontPID: (restoreFront && !keepForegroundForMenu) ? savedFrontPID : nil,
@@ -813,6 +844,9 @@ public final class HybridExecutor: @unchecked Sendable {
                 chunkStartMs: chunkStartMs,
                 lastHumanFocusActionMs: lastFocusMs
             )
+            if restoreCursor {
+                cursorRestored = true
+            }
             await restoreForegroundState(
                 cursor: restoreCursor ? savedChunkCursor : nil,
                 frontPID: (restoreFront && !keepForegroundForMenu) ? savedFrontPID : nil,
@@ -1230,11 +1264,12 @@ public final class HybridExecutor: @unchecked Sendable {
                 savedHumanDragCursor = savedCursor
                 savedHumanDragFrontPID = savedFrontPID
             }
-            if await activateAppAt(point: pt) {
-                try? await Task.sleep(for: .milliseconds(12))
+            if await activateAppAt(point: pt) > 0 {
+                try? await Task.sleep(for: .milliseconds(25))
             }
             beginSyntheticInjection()
             defer { endSyntheticInjection() }
+            warpCursorTo(pt)
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
@@ -1298,11 +1333,12 @@ public final class HybridExecutor: @unchecked Sendable {
             let savedFrontPID: pid_t? = await MainActor.run {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier
             }
-            if await activateAppAt(point: pt) {
-                try? await Task.sleep(for: .milliseconds(12))
+            if await activateAppAt(point: pt) > 0 {
+                try? await Task.sleep(for: .milliseconds(25))
             }
             beginSyntheticInjection()
             defer { endSyntheticInjection() }
+            warpCursorTo(pt)
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
@@ -1341,11 +1377,12 @@ public final class HybridExecutor: @unchecked Sendable {
             let savedFrontPID: pid_t? = await MainActor.run {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier
             }
-            if await activateAppAt(point: pt) {
-                try? await Task.sleep(for: .milliseconds(12))
+            if await activateAppAt(point: pt) > 0 {
+                try? await Task.sleep(for: .milliseconds(25))
             }
             beginSyntheticInjection()
             defer { endSyntheticInjection() }
+            warpCursorTo(pt)
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
@@ -1582,12 +1619,20 @@ public final class HybridExecutor: @unchecked Sendable {
             return true
         }
 
-        // Prefer kAXFrontmostAttribute first: unlike NSRunningApplication.activate(), it does not
-        // pull all windows across physical/fullscreen Spaces and avoids virtual-display flicker.
+        let bundleURL: URL? = await MainActor.run {
+            guard let app = NSRunningApplication(processIdentifier: pid) else { return nil }
+            if app.isHidden {
+                _ = app.unhide()
+            }
+            return app.bundleURL
+        }
+
+        // Prefer kAXFrontmostAttribute first: unlike LaunchServices activation, it does not
+        // pull windows from other physical/fullscreen Spaces.
         if preferAX {
             let appEl = AXUIElementCreateApplication(pid)
             _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            for _ in 0..<3 {
+            for _ in 0..<5 {
                 try? await Task.sleep(for: .milliseconds(10))
                 let isFront = await MainActor.run {
                     NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
@@ -1598,13 +1643,17 @@ public final class HybridExecutor: @unchecked Sendable {
             }
         }
 
-        let activated = await MainActor.run {
-            NSRunningApplication(processIdentifier: pid)?.activate() ?? false
+        // Fallback via LaunchServices openApplication(activates: true): unlike cooperative
+        // NSRunningApplication.activate(), this succeeds from a .prohibited background sidecar on macOS 14+.
+        if let bundleURL {
+            await Self.activateAppViaWorkspace(bundleURL: bundleURL)
+        } else {
+            await MainActor.run {
+                _ = NSRunningApplication(processIdentifier: pid)?.activate()
+            }
         }
-        if !activated {
-            let appEl = AXUIElementCreateApplication(pid)
-            _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        }
+        let appEl = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
 
         for step in 0..<6 {
             try? await Task.sleep(for: .milliseconds(10))
@@ -1615,7 +1664,6 @@ public final class HybridExecutor: @unchecked Sendable {
                 return true
             }
             if step == 2 {
-                let appEl = AXUIElementCreateApplication(pid)
                 _ = AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             }
         }
@@ -1624,20 +1672,30 @@ public final class HybridExecutor: @unchecked Sendable {
         }
     }
 
-    private func activateAppAt(point: CGPoint) async -> Bool {
-        guard let hit = windowManager.windowInfoAt(displayPoint: point) else { return false }
+    @MainActor
+    private static func activateAppViaWorkspace(bundleURL: URL) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+                continuation.resume()
+            }
+        }
+    }
+
+    private func activateAppAt(point: CGPoint) async -> Int {
+        guard let hit = windowManager.windowInfoAt(displayPoint: point) else { return 0 }
         let targetPID = hit.pid
         let wasFront = await MainActor.run {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
         }
-        // Mark and raise the target virtual-display window BEFORE activating the app so macOS
-        // does not momentarily activate a physical-display or fullscreen window of the same PID.
         let preChanged = windowManager.focusWindow(hit)
         if !wasFront {
             _ = await ensureAppFrontmost(pid: targetPID, preferAX: true)
             _ = windowManager.focusWindow(hit)
+            return 50
         }
-        return !wasFront || preChanged
+        return preChanged ? 30 : 0
     }
 
     private func activateVirtualAppIfNeeded(displayID: CGDirectDisplayID) async -> VirtualFocusStatus {
@@ -1681,8 +1739,9 @@ public final class HybridExecutor: @unchecked Sendable {
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
             if !hittingMenu {
-                if await activateAppAt(point: pt) {
-                    try? await Task.sleep(for: .milliseconds(30))
+                let settleMs = await activateAppAt(point: pt)
+                if settleMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(settleMs))
                 }
             }
             emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
@@ -1696,8 +1755,9 @@ public final class HybridExecutor: @unchecked Sendable {
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
             if !hittingMenu {
-                if await activateAppAt(point: pt) {
-                    try? await Task.sleep(for: .milliseconds(30))
+                let settleMs = await activateAppAt(point: pt)
+                if settleMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(settleMs))
                 }
             }
             emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
@@ -1711,8 +1771,9 @@ public final class HybridExecutor: @unchecked Sendable {
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
             if !hittingMenu {
-                if await activateAppAt(point: pt) {
-                    try? await Task.sleep(for: .milliseconds(30))
+                let settleMs = await activateAppAt(point: pt)
+                if settleMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(settleMs))
                 }
             }
             emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
@@ -1732,8 +1793,9 @@ public final class HybridExecutor: @unchecked Sendable {
             let start = resolvePoint(nx: x1, ny: y1, displayID: displayID)
             let end = resolvePoint(nx: x2, ny: y2, displayID: displayID)
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
-            if await activateAppAt(point: start) {
-                try? await Task.sleep(for: .milliseconds(30))
+            let dragSettleMs = await activateAppAt(point: start)
+            if dragSettleMs > 0 {
+                try? await Task.sleep(for: .milliseconds(dragSettleMs))
             }
             emitAgentCursor(AgentCursorEvent(kind: "drag", x: x1, y: y1, x2: x2, y2: y2))
             performCGDrag(from: start, to: end)
@@ -1848,6 +1910,7 @@ public final class HybridExecutor: @unchecked Sendable {
     private func performCGHover(at pt: CGPoint) {
         beginSyntheticInjection()
         defer { endSyntheticInjection() }
+        warpCursorTo(pt)
         if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
             move.post(tap: .cghidEventTap)
         }
@@ -1947,6 +2010,17 @@ public final class HybridExecutor: @unchecked Sendable {
         }
     }
 
+    private func makePrivateMouseSource() -> CGEventSource? {
+        let source = CGEventSource(stateID: .privateState)
+        source?.localEventsSuppressionInterval = 0.0
+        return source
+    }
+
+    private func warpCursorTo(_ pt: CGPoint) {
+        CGWarpMouseCursorPosition(pt)
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+
     private func makeTaggedMouseEvent(
         type: CGEventType,
         point: CGPoint,
@@ -1954,7 +2028,7 @@ public final class HybridExecutor: @unchecked Sendable {
         clickState: Int64 = 1,
         buttonNumber: Int64? = nil
     ) -> CGEvent? {
-        let source = CGEventSource(stateID: .privateState)
+        let source = makePrivateMouseSource()
         guard let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
             return nil
         }
@@ -1968,7 +2042,7 @@ public final class HybridExecutor: @unchecked Sendable {
     }
 
     private func makeTaggedScrollEvent(at point: CGPoint, dy: Int32, dx: Int32 = 0) -> CGEvent? {
-        let source = CGEventSource(stateID: .privateState)
+        let source = makePrivateMouseSource()
         guard let ev = CGEvent(
             scrollWheelEvent2Source: source,
             units: .pixel,
@@ -1985,81 +2059,75 @@ public final class HybridExecutor: @unchecked Sendable {
         return ev
     }
 
-    private func withSavedCursor(drainUsec: useconds_t = 18_000, _ body: () -> Void) {
-        let saved = CGEvent(source: nil)?.location
-        beginSyntheticInjection()
-        defer { endSyntheticInjection() }
-        body()
-        if drainUsec > 0 {
-            usleep(drainUsec)
-        }
-        if let saved {
-            CGWarpMouseCursorPosition(sanitizePhysicalCursor(saved))
-            CGAssociateMouseAndMouseCursorPosition(1)
-        }
-    }
-
     private func performCGMouseClick(at pt: CGPoint, rightButton: Bool, clickCount: Int) {
         let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
         let button: CGMouseButton = rightButton ? .right : .left
 
-        withSavedCursor {
-            if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
-                move.post(tap: .cghidEventTap)
+        beginSyntheticInjection()
+        defer { endSyntheticInjection() }
+        warpCursorTo(pt)
+        if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        usleep(12_000)
+        for clickIdx in 1...clickCount {
+            if let down = makeTaggedMouseEvent(type: downType, point: pt, button: button, clickState: Int64(clickIdx)) {
+                down.post(tap: .cghidEventTap)
             }
-            usleep(8_000)
-            for clickIdx in 1...clickCount {
-                if let down = makeTaggedMouseEvent(type: downType, point: pt, button: button, clickState: Int64(clickIdx)) {
-                    down.post(tap: .cghidEventTap)
-                }
-                usleep(28_000)
-                if let up = makeTaggedMouseEvent(type: upType, point: pt, button: button, clickState: Int64(clickIdx)) {
-                    up.post(tap: .cghidEventTap)
-                }
-                if clickIdx < clickCount {
-                    usleep(12_000)
-                }
+            usleep(32_000)
+            if let up = makeTaggedMouseEvent(type: upType, point: pt, button: button, clickState: Int64(clickIdx)) {
+                up.post(tap: .cghidEventTap)
+            }
+            if clickIdx < clickCount {
+                usleep(12_000)
             }
         }
+        usleep(18_000)
     }
 
     private func performCGDrag(from start: CGPoint, to end: CGPoint) {
-        withSavedCursor {
-            if let move = makeTaggedMouseEvent(type: .mouseMoved, point: start, button: .left) {
-                move.post(tap: .cghidEventTap)
-            }
-            usleep(8_000)
-            if let down = makeTaggedMouseEvent(type: .leftMouseDown, point: start, button: .left) {
-                down.post(tap: .cghidEventTap)
-            }
-            usleep(16_000)
-            let steps = 8
-            for step in 1...steps {
-                let frac = Double(step) / Double(steps)
-                let p = CGPoint(
-                    x: start.x + (end.x - start.x) * frac,
-                    y: start.y + (end.y - start.y) * frac
-                )
-                if let drag = makeTaggedMouseEvent(type: .leftMouseDragged, point: p, button: .left) {
-                    drag.post(tap: .cghidEventTap)
-                }
-                usleep(10_000)
-            }
-            if let up = makeTaggedMouseEvent(type: .leftMouseUp, point: end, button: .left) {
-                up.post(tap: .cghidEventTap)
-            }
+        beginSyntheticInjection()
+        defer { endSyntheticInjection() }
+        warpCursorTo(start)
+        if let move = makeTaggedMouseEvent(type: .mouseMoved, point: start, button: .left) {
+            move.post(tap: .cghidEventTap)
         }
+        usleep(12_000)
+        if let down = makeTaggedMouseEvent(type: .leftMouseDown, point: start, button: .left) {
+            down.post(tap: .cghidEventTap)
+        }
+        usleep(16_000)
+        let steps = 8
+        for step in 1...steps {
+            let frac = Double(step) / Double(steps)
+            let p = CGPoint(
+                x: start.x + (end.x - start.x) * frac,
+                y: start.y + (end.y - start.y) * frac
+            )
+            if let drag = makeTaggedMouseEvent(type: .leftMouseDragged, point: p, button: .left) {
+                drag.post(tap: .cghidEventTap)
+            }
+            usleep(10_000)
+        }
+        if let up = makeTaggedMouseEvent(type: .leftMouseUp, point: end, button: .left) {
+            up.post(tap: .cghidEventTap)
+        }
+        usleep(18_000)
     }
 
     private func performCGScroll(at pt: CGPoint, dy: Int32, dx: Int32 = 0, drainUsec: useconds_t = 18_000) {
-        withSavedCursor(drainUsec: drainUsec) {
-            if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
-                move.post(tap: .cghidEventTap)
-            }
-            if let ev = makeTaggedScrollEvent(at: pt, dy: dy, dx: dx) {
-                ev.post(tap: .cghidEventTap)
-            }
+        beginSyntheticInjection()
+        defer { endSyntheticInjection() }
+        warpCursorTo(pt)
+        if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
+            move.post(tap: .cghidEventTap)
+        }
+        if let ev = makeTaggedScrollEvent(at: pt, dy: dy, dx: dx) {
+            ev.post(tap: .cghidEventTap)
+        }
+        if drainUsec > 0 {
+            usleep(drainUsec)
         }
     }
 
