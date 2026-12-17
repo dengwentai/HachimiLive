@@ -703,9 +703,10 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 	dialer := &fakeLiveDialer{}
 	drv := newFakeDriver()
 	drv.elements[[2]int{640, 400}] = ElementInfo{
-		Found: true,
-		Role:  "AXButton",
-		Title: "Delete Repository",
+		Found:       true,
+		Role:        "AXGroup",
+		Title:       "Delete Repository",
+		Description: "press enter and backspace to add and remove notes",
 	}
 
 	collector := newEventCollector()
@@ -717,11 +718,28 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 	}
 	sess := dialer.latestSession()
 
+	// Unflagged clicks must NOT be heuristically intercepted by AX keywords.
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "no-flag-1",
+			Name: "click",
+			Args: map[string]any{"x": 500, "y": 500},
+		}},
+	}
+	sess.waitFor(t, "unflagged click executed directly", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	drv.mu.Lock()
+	if len(drv.chunks) != 1 {
+		drv.mu.Unlock()
+		t.Fatalf("expected unflagged click to execute directly, got %d chunks", len(drv.chunks))
+	}
+	drv.mu.Unlock()
+
+	// Model-flagged confirm_destructive=true intercepts for approval.
 	sess.eventsCh <- LiveServerEvent{
 		ToolCalls: []LiveToolCall{{
 			ID:   "hr-1",
 			Name: "click",
-			Args: map[string]any{"x": 500, "y": 500},
+			Args: map[string]any{"x": 500, "y": 500, "confirm_destructive": true},
 		}},
 	}
 
@@ -729,26 +747,26 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 	if orch.State() != StateAwaitingApproval {
 		t.Fatalf("State() = %s, want awaiting_approval", orch.State())
 	}
-	if !strings.Contains(hrEv.HighRiskAction, "click! 640 400") || !strings.Contains(hrEv.HighRiskReason, "Delete Repository") {
+	if !strings.Contains(hrEv.HighRiskAction, "click! 640 400") || !strings.Contains(hrEv.HighRiskReason, "confirm_destructive") {
 		t.Fatalf("unexpected high_risk event: %+v", hrEv)
 	}
 	drv.mu.Lock()
-	if len(drv.chunks) != 0 {
-		t.Fatalf("expected 0 executed chunks before approval, got %d", len(drv.chunks))
+	if len(drv.chunks) != 1 {
+		t.Fatalf("expected no new executed chunk before approval, got %d", len(drv.chunks))
 	}
 	drv.captureJPEG = []byte("after-approved-delete")
 	drv.mu.Unlock()
 
 	orch.ApproveHighRisk()
 
-	sess.waitFor(t, "approved tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	sess.waitFor(t, "approved tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
 	drv.mu.Lock()
-	if len(drv.chunks) != 1 || !drv.chunks[0].Approved {
+	if len(drv.chunks) != 2 || !drv.chunks[1].Approved {
 		t.Fatalf("expected 1 approved chunk, got %+v", drv.chunks)
 	}
 	drv.mu.Unlock()
 	sess.mu.Lock()
-	approvedResp := sess.toolResps[0][0]
+	approvedResp := sess.toolResps[1][0]
 	sess.mu.Unlock()
 	if len(approvedResp.JPEGs) != 1 || string(approvedResp.JPEGs[0]) != "after-approved-delete" {
 		t.Fatalf("approved response JPEGs = %q", approvedResp.JPEGs)
@@ -758,7 +776,7 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 		ToolCalls: []LiveToolCall{{
 			ID:   "hr-2",
 			Name: "click",
-			Args: map[string]any{"x": 500, "y": 500},
+			Args: map[string]any{"x": 500, "y": 500, "confirm_destructive": true},
 		}},
 	}
 	collector.waitForCount(t, "high_risk", 2)
@@ -768,9 +786,9 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 
 	orch.RejectHighRisk()
 
-	sess.waitFor(t, "rejected tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+	sess.waitFor(t, "rejected tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 3 })
 	sess.mu.Lock()
-	rejResp := sess.toolResps[1][0]
+	rejResp := sess.toolResps[2][0]
 	sess.mu.Unlock()
 	if rejResp.Response["rejected_by_user"] != true {
 		t.Fatalf("expected rejected_by_user=true, got %+v", rejResp.Response)
@@ -778,7 +796,7 @@ func TestHighRiskInterceptionApproveAndReject(t *testing.T) {
 	drv.mu.Lock()
 	totalChunks := len(drv.chunks)
 	drv.mu.Unlock()
-	if totalChunks != 1 {
+	if totalChunks != 2 {
 		t.Fatalf("rejected action must not execute on driver; chunks=%d", totalChunks)
 	}
 }

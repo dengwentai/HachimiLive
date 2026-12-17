@@ -1861,9 +1861,11 @@ func (o *Orchestrator) parkForHighRiskApproval(
 	e.ActionLine = dec.actionLine
 	e.HighRiskAction = hrLine
 	e.HighRiskReason = reason
-	e.CursorX = hrAct.X
-	e.CursorY = hrAct.Y
-	e.HasCursor = true
+	if cx, cy, ok := hrAct.TargetPoint(); ok {
+		e.CursorX = cx
+		e.CursorY = cy
+		e.HasCursor = true
+	}
 	hrEv = &e
 	o.mu.Unlock()
 
@@ -2060,29 +2062,12 @@ func (o *Orchestrator) finishToolTurn(
 	}
 }
 
-func (o *Orchestrator) probeHighRisk(ctx context.Context, actions []Action) (Action, string, bool) {
+func (o *Orchestrator) probeHighRisk(_ context.Context, actions []Action) (Action, string, bool) {
 	for _, act := range actions {
-		if act.A != "click" && act.A != "dbl" && act.A != "rclick" {
-			continue
-		}
 		if act.IsHighRisk() {
 			marked := act
 			marked.Risk = RiskHigh
 			return marked, "confirm_destructive flagged by model", true
-		}
-		if o.driver == nil {
-			continue
-		}
-		probeCtx, cancel := context.WithTimeout(ctx, highRiskProbeTimeout)
-		elem, err := o.driver.GetElementAt(probeCtx, act.X, act.Y)
-		cancel()
-		if ctx.Err() != nil {
-			return Action{}, "", false
-		}
-		if err == nil && elem.Found && IsHighRiskElement(elem.Title, elem.Description, elem.Role) {
-			marked := act
-			marked.Risk = RiskHigh
-			return marked, formatElementHighRiskReason(elem.Title, elem.Description, elem.Role), true
 		}
 	}
 	return Action{}, "", false
@@ -2727,9 +2712,13 @@ func decodeStepActions(verb string, args map[string]any, screenW, screenH int, n
 		if boolArg(args, "select_all") {
 			acts = append(acts, Action{A: "key", K: selectAllCombo()}, Action{A: "key", K: "Backspace"})
 		}
-		acts = append(acts, Action{A: "type", T: text, Note: note})
+		risk := RiskLow
+		if boolArg(args, "confirm_destructive", "high_risk") {
+			risk = RiskHigh
+		}
+		acts = append(acts, Action{A: "type", T: text, Risk: risk, Note: note})
 		if boolArg(args, "press_enter") {
-			acts = append(acts, Action{A: "key", K: "Return"})
+			acts = append(acts, Action{A: "key", K: "Return", Risk: risk})
 		}
 		return acts, nil
 
@@ -2745,7 +2734,11 @@ func decodeStepActions(verb string, args map[string]any, screenW, screenH int, n
 			}
 			keyVal = rawKey
 		}
-		return []Action{{A: "key", K: keyVal, Note: note}}, nil
+		risk := RiskLow
+		if boolArg(args, "confirm_destructive", "high_risk") {
+			risk = RiskHigh
+		}
+		return []Action{{A: "key", K: keyVal, Risk: risk, Note: note}}, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported step action %q", verb)

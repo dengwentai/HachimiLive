@@ -351,9 +351,10 @@ func TestRunTaskHighRiskWatchPollerAndMetrics(t *testing.T) {
 								ID:   "tc-3",
 								Name: "click",
 								Args: map[string]any{
-									"x":     250,
-									"y":     300,
-									"think": "abort on watch frame",
+									"x":                   250,
+									"y":                   300,
+									"think":               "abort on watch frame",
+									"confirm_destructive": true,
 								},
 							},
 						},

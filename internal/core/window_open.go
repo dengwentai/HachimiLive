@@ -517,3 +517,25 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 		"virtual_windows": summarizeVirtualWindows(refreshed),
 	}
 }
+
+func containsWordBounded(text, kw string) bool {
+	start := 0
+	for {
+		idx := strings.Index(text[start:], kw)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(kw)
+		leftOK := pos == 0 || !isASCIILetter(text[pos-1])
+		rightOK := end == len(text) || !isASCIILetter(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
