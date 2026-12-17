@@ -18,7 +18,7 @@ import (
 
 const (
 	DefaultBatchAbortDiffThreshold = 0.18
-	maxAXSnapshotItems             = 60
+	maxAXSnapshotItems             = 90
 	highRiskProbeTimeout           = 250 * time.Millisecond
 	defaultOpenSettleDelay         = 80 * time.Millisecond
 	maxAutoReconnects              = 2
@@ -1691,7 +1691,11 @@ func (o *Orchestrator) runDriverChunkTool(
 		fields["error"] = err.Error()
 	}
 
-	changed := frame.Status != FrameNoChange
+	effectiveFrame := frame
+	if effectiveFrame.Status == FrameNoChange && effectiveFrame.DiffRatio > 0 {
+		effectiveFrame.Status = FrameStatic
+	}
+	changed := effectiveFrame.Status != FrameNoChange
 	axPressSucceeded := strings.EqualFold(res.LayerUsed, "AX") && err == nil && res.ExecutedCount > 0
 	o.mu.Lock()
 	o.guard.OnStepOutcome(err != nil || (!changed && !axPressSucceeded))
@@ -1702,8 +1706,8 @@ func (o *Orchestrator) runDriverChunkTool(
 	o.recordChunkClickOutcome(dec.actions, changed || axPressSucceeded)
 
 	includeAX := changed || axPressSucceeded
-	resp := o.buildResponseMap(ctx, sessGen, fields, frame.Status, includeAX)
-	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
+	resp := o.buildResponseMap(ctx, sessGen, fields, effectiveFrame.Status, includeAX)
+	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, effectiveFrame, jpegs, resp, StateThinking, nil)
 }
 
 func (o *Orchestrator) applySemanticAndDeadClickGuards(ctx context.Context, dec *decodedTool, screenW int) map[string]any {

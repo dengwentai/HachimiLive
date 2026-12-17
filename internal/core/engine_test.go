@@ -2597,3 +2597,65 @@ func TestAXButtonPressNotMarkedDeadClickOnLowPixelDiff(t *testing.T) {
 		t.Fatalf("expected all 4 AX button clicks to execute without dead-click refusal, got %d", executed)
 	}
 }
+
+func TestSubtleLocalDiffPromotesNoChangeToStaticAndRefreshesAX(t *testing.T) {
+	drv := newFakeDriver()
+	drv.axSnap = AXSnapshot{Items: []AXItem{{Key: "tempo", Line: `input [val="120"] (760,746)`}}}
+	step := 0
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		step++
+		drv.mu.Lock()
+		drv.axSnap = AXSnapshot{Items: []AXItem{{Key: "tempo", Line: fmt.Sprintf(`input [val="%d"] (760,746)`, 120+step*10)}}}
+		drv.mu.Unlock()
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			LayerUsed:     "CG",
+			Frame: FrameBundle{
+				Width:     1280,
+				Height:    800,
+				Status:    FrameNoChange,
+				DiffRatio: 0.0012,
+				PNGs:      [][]byte{[]byte("subtle-drum-or-slider-change-jpeg")},
+			},
+		}, nil
+	}
+
+	dialer := &fakeLiveDialer{}
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeSilent}, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Add drum beats and adjust tempo"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	for i := 1; i <= 3; i++ {
+		sess.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{{
+				ID:   fmt.Sprintf("subtle-click-%d", i),
+				Name: "click",
+				Args: map[string]any{"x": 578, "y": 643},
+			}},
+		}
+		sess.waitFor(t, fmt.Sprintf("subtle click %d response", i), func(s *fakeLiveSession) bool { return len(s.toolResps) == i })
+		collector.waitForCount(t, "chunk_done", i)
+	}
+
+	sess.mu.Lock()
+	r1 := sess.toolResps[0][0].Response
+	r3 := sess.toolResps[2][0].Response
+	sess.mu.Unlock()
+
+	if r1["frame_status"] != string(FrameStatic) {
+		t.Fatalf("expected subtle diff (0.0012) promoted to STATIC, got %+v", r1)
+	}
+	if ax1, _ := r1["ax_snapshot"].(string); !strings.Contains(ax1, `val="130"`) {
+		t.Fatalf("expected refreshed ax_snapshot with val=130, got %q", ax1)
+	}
+	if r3["dead_click"] == true || r3["ok"] != true {
+		t.Fatalf("expected 3rd click with subtle diff not refused as dead_click, got %+v", r3)
+	}
+}

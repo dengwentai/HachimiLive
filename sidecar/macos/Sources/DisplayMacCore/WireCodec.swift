@@ -1517,7 +1517,7 @@ public struct RawAXControl: Sendable, Equatable {
 }
 
 public enum AXSnapshotFormatter {
-    public static let maxItems = 55
+    public static let maxItems = 90
     public static let maxLabelChars = 40
     public static let maxValueChars = 24
 

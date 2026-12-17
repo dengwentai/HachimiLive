@@ -351,7 +351,7 @@ public final class HybridExecutor: @unchecked Sendable {
         }
 
         let maxDepth = 14
-        let maxVisited = 420
+        let maxVisited = 650
         let deadlineMs = FrameStream.nowMs() + 150
 
         var controls: [RawAXControl] = []

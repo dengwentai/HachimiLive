@@ -23,11 +23,11 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValueValuePropertyId,
 };
 
-pub const MAX_ITEMS: usize = 55;
+pub const MAX_ITEMS: usize = 90;
 pub const MAX_LABEL_CHARS: usize = 40;
 pub const MAX_VALUE_CHARS: usize = 24;
 const MAX_DEPTH: usize = 14;
-const MAX_VISITED: usize = 420;
+const MAX_VISITED: usize = 650;
 const WALK_BUDGET: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,7 +524,7 @@ mod tests {
 
     #[test]
     fn caps_items_at_max_items() {
-        let controls: Vec<RawAXControl> = (0..80)
+        let controls: Vec<RawAXControl> = (0..120)
             .map(|i| RawAXControl {
                 role: "button",
                 label: format!("Btn {i}"),
