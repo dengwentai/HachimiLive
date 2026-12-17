@@ -1912,7 +1912,6 @@ func (o *Orchestrator) finishToolTurn(
 			respMap["delta_ms"] = deltaMs
 		}
 	}
-	o.actCancel = nil
 	latencyMs := inferLatencyMs
 	if latencyMs <= 0 && !o.thinkStart.IsZero() {
 		latencyMs = time.Since(o.thinkStart).Milliseconds()
@@ -1928,62 +1927,7 @@ func (o *Orchestrator) finishToolTurn(
 	o.lastResponseTokens = 0
 	o.turnVideoFrames = 0
 	o.turnAudioBytesOut = 0
-	o.thinkStart = time.Now()
-
-	if dec.kind == toolKindDone && nextState == StateIdle {
-		o.hasActiveTask = false
-		o.guard.Reset()
-		if dec.text != "" {
-			o.memory.Record("agent", dec.text)
-		}
-	}
-	o.state = nextState
-
-	cd := o.snapshotEventLocked("chunk_done")
-	cd.Turn = turn
-	cd.ActionLine = dec.actionLine
-	cd.Note = dec.think
-	cd.FrameStatus = frame.Status
-	cd.CursorX = dec.cursorX
-	cd.CursorY = dec.cursorY
-	cd.HasCursor = dec.hasCursor
-	cd.LatencyMs = latencyMs
-	cd.PromptTokens = promptToks
-	cd.CachedTokens = cachedToks
-	cd.ResponseTokens = respToks
-	cd.VideoFrames = videoFrames
-	cd.AudioBytesOut = audioBytes
-	cd.FrameEpoch = epoch
-	chunkDoneEv := &cd
-
-	var finalEv *OrchestratorEvent
-	if postEv != nil {
-		pe := o.snapshotEventLocked(postEv.Type)
-		pe.Turn = turn
-		if postEv.ActionLine != "" {
-			pe.ActionLine = postEv.ActionLine
-		}
-		if postEv.FrameStatus != "" {
-			pe.FrameStatus = postEv.FrameStatus
-		}
-		if postEv.HasCursor {
-			pe.CursorX = postEv.CursorX
-			pe.CursorY = postEv.CursorY
-			pe.HasCursor = true
-		}
-		if postEv.TranscriptRole != "" {
-			pe.TranscriptRole = postEv.TranscriptRole
-		}
-		if postEv.Message != "" {
-			pe.Message = postEv.Message
-		}
-		finalEv = &pe
-	}
 	o.mu.Unlock()
-
-	if chunkDoneEv != nil {
-		o.deliverEvent(*chunkDoneEv)
-	}
 
 	responses := make([]LiveToolResponse, 0, 1+len(dec.speculativeCalls)+len(extras))
 	responses = append(responses, LiveToolResponse{
@@ -2027,36 +1971,91 @@ func (o *Orchestrator) finishToolTurn(
 
 	sendErr := sess.SendToolResponses(ctx, responses)
 
+	var chunkDoneEv *OrchestratorEvent
+	var finalEv *OrchestratorEvent
 	var errEv *OrchestratorEvent
-	if sendErr != nil {
-		o.mu.Lock()
-		if !o.closed && o.sessionGen == sessGen {
-			if o.hasActiveTask && !(dec.kind == toolKindDone && nextState == StateIdle) && dec.kind != toolKindAskUser && o.reconnectAttempts < maxAutoReconnects {
-				o.reconnectAttempts++
-				if o.session == sess {
-					o.session = nil
-					o.sessionHasVideoFrame = false
-				}
-				o.state = StateThinking
-				o.mu.Unlock()
-				_ = sess.Close()
-				go o.recoverActiveSession()
-				return
+	o.mu.Lock()
+	if !o.closed && ctx.Err() == nil && o.frameEpoch == epoch && o.sessionGen == sessGen {
+		o.actCancel = nil
+		o.thinkStart = time.Now()
+		if dec.kind == toolKindDone && nextState == StateIdle {
+			o.hasActiveTask = false
+			o.guard.Reset()
+			if dec.text != "" {
+				o.memory.Record("agent", dec.text)
 			}
+		}
+		if sendErr != nil && o.hasActiveTask && !(dec.kind == toolKindDone && nextState == StateIdle) && dec.kind != toolKindAskUser && o.reconnectAttempts < maxAutoReconnects {
+			o.reconnectAttempts++
+			if o.session == sess {
+				o.session = nil
+				o.sessionHasVideoFrame = false
+			}
+			o.state = StateThinking
+			o.mu.Unlock()
+			_ = sess.Close()
+			go o.recoverActiveSession()
+			return
+		}
+		o.state = nextState
+
+		cd := o.snapshotEventLocked("chunk_done")
+		cd.Turn = turn
+		cd.ActionLine = dec.actionLine
+		cd.Note = dec.think
+		cd.FrameStatus = frame.Status
+		cd.CursorX = dec.cursorX
+		cd.CursorY = dec.cursorY
+		cd.HasCursor = dec.hasCursor
+		cd.LatencyMs = latencyMs
+		cd.PromptTokens = promptToks
+		cd.CachedTokens = cachedToks
+		cd.ResponseTokens = respToks
+		cd.VideoFrames = videoFrames
+		cd.AudioBytesOut = audioBytes
+		cd.FrameEpoch = epoch
+		chunkDoneEv = &cd
+
+		if postEv != nil {
+			pe := o.snapshotEventLocked(postEv.Type)
+			pe.Turn = turn
+			if postEv.ActionLine != "" {
+				pe.ActionLine = postEv.ActionLine
+			}
+			if postEv.FrameStatus != "" {
+				pe.FrameStatus = postEv.FrameStatus
+			}
+			if postEv.HasCursor {
+				pe.CursorX = postEv.CursorX
+				pe.CursorY = postEv.CursorY
+				pe.HasCursor = true
+			}
+			if postEv.TranscriptRole != "" {
+				pe.TranscriptRole = postEv.TranscriptRole
+			}
+			if postEv.Message != "" {
+				pe.Message = postEv.Message
+			}
+			finalEv = &pe
+		}
+		if sendErr != nil {
 			ee := o.snapshotEventLocked("error")
 			ee.Message = sendErr.Error()
 			errEv = &ee
 		}
-		o.mu.Unlock()
 	}
+	o.mu.Unlock()
 
+	if chunkDoneEv != nil {
+		o.deliverEvent(*chunkDoneEv)
+	}
 	if finalEv != nil {
 		o.deliverEvent(*finalEv)
 	}
 	if errEv != nil {
 		o.deliverEvent(*errEv)
 	}
-	if dec.kind == toolKindDone && nextState == StateIdle {
+	if sendErr == nil && dec.kind == toolKindDone && nextState == StateIdle {
 		o.maybeReconnectOnGoAway(sessGen)
 	}
 }
@@ -2127,7 +2126,7 @@ func (o *Orchestrator) buildResponseMap(ctx context.Context, _ uint64, base map[
 		out["pinned_goal"] = pinned
 	}
 	if recentContext != "" {
-		out["recent_context"] = recentContext
+		out["recent_context"] = "Continue from the current screen without repeating completed steps. " + recentContext
 	}
 	if includeAX {
 		if axText := o.captureNormalizedAX(ctx); axText != "" {

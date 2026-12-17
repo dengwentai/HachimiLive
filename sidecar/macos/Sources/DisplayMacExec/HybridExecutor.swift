@@ -10,13 +10,11 @@ private let hachimiEventTag: Int64 = 0x48414348
 
 private enum ExecutionLayer: Int {
     case ax = 0
-    case bg = 1
-    case cg = 2
+    case cg = 1
 
     var wireName: String {
         switch self {
         case .ax: return "AX"
-        case .bg: return "BG"
         case .cg: return "CG"
         }
     }
@@ -1384,9 +1382,6 @@ public final class HybridExecutor: @unchecked Sendable {
             let dxVal = (rawDx.isFinite ? rawDx : 0.0).rounded()
             let clampedY = Int32(max(-10_000.0, min(10_000.0, dyVal)))
             let clampedX = Int32(max(-10_000.0, min(10_000.0, dxVal)))
-            if await performBackgroundScroll(at: pt, dy: -clampedY, dx: -clampedX) {
-                return true
-            }
             let savedCursor = CGEvent(source: nil)?.location
             let savedFrontPID: pid_t? = await MainActor.run {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -1668,9 +1663,6 @@ public final class HybridExecutor: @unchecked Sendable {
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
             if !onPopupMenu && !hasSubsequentKeyboard {
                 if performAXClick(at: pt) { return SingleActionOutcome(layer: .ax) }
-                if await performBackgroundClick(at: pt, rightButton: false, clickCount: 1) {
-                    return SingleActionOutcome(layer: .bg)
-                }
             }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
@@ -1686,10 +1678,6 @@ public final class HybridExecutor: @unchecked Sendable {
             guard let x = action.x, let y = action.y else { return nil }
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
-            if !onPopupMenu && !hasSubsequentKeyboard,
-               await performBackgroundClick(at: pt, rightButton: false, clickCount: 2) {
-                return SingleActionOutcome(layer: .bg)
-            }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
             if !hittingMenu {
@@ -1704,10 +1692,6 @@ public final class HybridExecutor: @unchecked Sendable {
             guard let x = action.x, let y = action.y else { return nil }
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
-            if !onPopupMenu && !hasSubsequentKeyboard,
-               await performBackgroundClick(at: pt, rightButton: true, clickCount: 1) {
-                return SingleActionOutcome(layer: .bg, keepForeground: true)
-            }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
             if !hittingMenu {
@@ -1721,9 +1705,6 @@ public final class HybridExecutor: @unchecked Sendable {
         case "hover":
             guard let x = action.x, let y = action.y else { return nil }
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
-            if await performBackgroundHover(at: pt) {
-                return SingleActionOutcome(layer: .bg)
-            }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             performCGHover(at: pt)
             return SingleActionOutcome(layer: .cg)
@@ -1751,9 +1732,6 @@ public final class HybridExecutor: @unchecked Sendable {
             let dyVal = (action.dy?.isFinite == true ? action.dy! : defaultDy).rounded()
             let dy = Int32(max(-10_000.0, min(10_000.0, dyVal)))
             let dx = Int32(max(-10_000.0, min(10_000.0, dxVal)))
-            if await performBackgroundScroll(at: pt, dy: -dy, dx: -dx) {
-                return SingleActionOutcome(layer: .bg)
-            }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             performCGScroll(at: pt, dy: -dy, dx: -dx)
             return SingleActionOutcome(layer: .cg)
@@ -1843,72 +1821,6 @@ public final class HybridExecutor: @unchecked Sendable {
                 ev.setIntegerValueField(field, value: wid)
             }
         }
-    }
-
-    private func performBackgroundScroll(at pt: CGPoint, dy: Int32, dx: Int32 = 0) async -> Bool {
-        guard let hit = windowManager.windowInfoAt(displayPoint: pt),
-              let beforeGrid = frameStream.latestFrame()?.grid,
-              let ev = makeTaggedScrollEvent(at: pt, dy: dy, dx: dx) else {
-            return false
-        }
-
-        stampWindow(ev, windowID: hit.windowID)
-        ev.postToPid(hit.pid)
-
-        try? await Task.sleep(for: .milliseconds(65))
-        guard let afterGrid = frameStream.latestFrame()?.grid else {
-            return false
-        }
-        return classifier.diffRatio(beforeGrid, afterGrid) > 0.001
-    }
-
-    private func performBackgroundClick(at pt: CGPoint, rightButton: Bool, clickCount: Int) async -> Bool {
-        guard let hit = windowManager.windowInfoAt(displayPoint: pt),
-              let beforeGrid = frameStream.latestFrame()?.grid else {
-            return false
-        }
-
-        let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
-        let button: CGMouseButton = rightButton ? .right : .left
-
-        if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
-            stampWindow(move, windowID: hit.windowID)
-            move.postToPid(hit.pid)
-        }
-        for clickIdx in 1...max(1, clickCount) {
-            if let down = makeTaggedMouseEvent(type: downType, point: pt, button: button, clickState: Int64(clickIdx)) {
-                stampWindow(down, windowID: hit.windowID)
-                down.postToPid(hit.pid)
-            }
-            if let up = makeTaggedMouseEvent(type: upType, point: pt, button: button, clickState: Int64(clickIdx)) {
-                stampWindow(up, windowID: hit.windowID)
-                up.postToPid(hit.pid)
-            }
-        }
-
-        try? await Task.sleep(for: .milliseconds(65))
-        guard let afterGrid = frameStream.latestFrame()?.grid else {
-            return false
-        }
-        return classifier.diffRatio(beforeGrid, afterGrid) > 0.001
-    }
-
-    private func performBackgroundHover(at pt: CGPoint) async -> Bool {
-        guard let hit = windowManager.windowInfoAt(displayPoint: pt),
-              let beforeGrid = frameStream.latestFrame()?.grid,
-              let ev = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) else {
-            return false
-        }
-
-        stampWindow(ev, windowID: hit.windowID)
-        ev.postToPid(hit.pid)
-
-        try? await Task.sleep(for: .milliseconds(65))
-        guard let afterGrid = frameStream.latestFrame()?.grid else {
-            return false
-        }
-        return classifier.diffRatio(beforeGrid, afterGrid) > 0.001
     }
 
     private func performCGHover(at pt: CGPoint) {

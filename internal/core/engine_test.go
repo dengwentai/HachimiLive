@@ -31,6 +31,7 @@ type fakeLiveSession struct {
 	audioEnds    int
 	texts        []string
 	toolResps    [][]LiveToolResponse
+	sendToolHook func([]LiveToolResponse) error
 	closed       bool
 
 	notifyCh chan struct{}
@@ -93,11 +94,15 @@ func (s *fakeLiveSession) SendRealtimeText(_ context.Context, text string) error
 
 func (s *fakeLiveSession) SendToolResponses(_ context.Context, responses []LiveToolResponse) error {
 	s.mu.Lock()
+	hook := s.sendToolHook
 	cp := make([]LiveToolResponse, len(responses))
 	copy(cp, responses)
 	s.toolResps = append(s.toolResps, cp)
 	s.mu.Unlock()
 	s.signal()
+	if hook != nil {
+		return hook(cp)
+	}
 	return nil
 }
 
@@ -2279,5 +2284,79 @@ func TestEventDrivenWaitScreenAndTemporalAnchors(t *testing.T) {
 	epoch3, okEpoch3 := fbResp.Response["frame_epoch"].(uint64)
 	if !okEpoch3 || epoch3 <= epoch2 {
 		t.Fatalf("expected monotonic frame_epoch on fallback wait_screen (%d > %d): %+v", epoch3, epoch2, fbResp.Response)
+	}
+}
+
+func TestFinishToolTurnFencesCallsUntilResponseSent(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Click once"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sendingEntered := make(chan struct{})
+	releaseSend := make(chan struct{})
+	var primaryHookOnce sync.Once
+	sess.mu.Lock()
+	sess.sendToolHook = func(resps []LiveToolResponse) error {
+		if len(resps) > 0 && resps[0].ID == "call-1" {
+			primaryHookOnce.Do(func() {
+				close(sendingEntered)
+				<-releaseSend
+			})
+		}
+		return nil
+	}
+	sess.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "call-1",
+			Name: "click",
+			Args: map[string]any{"x": 200, "y": 200},
+		}},
+	}
+
+	select {
+	case <-sendingEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SendToolResponses to start")
+	}
+
+	if st := orch.State(); st != StateActing {
+		t.Fatalf("expected StateActing while SendToolResponses is in flight, got %s", st)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "stale-2",
+			Name: "click",
+			Args: map[string]any{"x": 300, "y": 300},
+		}},
+	}
+	sess.waitFor(t, "fenced response for stale-2", func(s *fakeLiveSession) bool { return len(s.toolResps) >= 2 })
+
+	close(releaseSend)
+	collector.waitForCount(t, "chunk_done", 1)
+
+	drv.mu.Lock()
+	chunkCount := len(drv.chunks)
+	drv.mu.Unlock()
+	if chunkCount != 1 {
+		t.Fatalf("stale tool call executed during SendToolResponses: got %d driver chunks, want 1", chunkCount)
+	}
+
+	sess.mu.Lock()
+	fencedResp := sess.toolResps[1][0]
+	sess.mu.Unlock()
+	if fencedResp.ID != "stale-2" || fencedResp.Response["skipped"] != "fenced_inspect_updated_frame" {
+		t.Fatalf("expected stale-2 to be fenced, got %+v", fencedResp)
 	}
 }

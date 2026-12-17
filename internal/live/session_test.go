@@ -216,8 +216,8 @@ func TestSetupHandshakeGemini4LiveAndExtendedThinking(t *testing.T) {
 		if decl["name"] != wt {
 			t.Fatalf("tool[%d]: want %q, got %v", i, wt, decl["name"])
 		}
-		if decl["behavior"] != "NON_BLOCKING" {
-			t.Fatalf("tool %s: want NON_BLOCKING, got %v", wt, decl["behavior"])
+		if decl["behavior"] != "BLOCKING" {
+			t.Fatalf("tool %s: want BLOCKING, got %v", wt, decl["behavior"])
 		}
 		params := decl["parameters"].(map[string]any)
 		order := params["propertyOrdering"].([]any)
@@ -575,15 +575,12 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 			},
 		})
 
-		var msgs []map[string]any
-		for i := 0; i < 2; i++ {
-			var m map[string]any
-			if err := websocket.JSON.Receive(ws, &m); err != nil {
-				break
-			}
-			msgs = append(msgs, m)
+		var msg map[string]any
+		if err := websocket.JSON.Receive(ws, &msg); err == nil {
+			gotMsgsCh <- []map[string]any{msg}
+		} else {
+			gotMsgsCh <- nil
 		}
-		gotMsgsCh <- msgs
 	}))
 	defer srv.Close()
 
@@ -631,8 +628,8 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 	}
 
 	msgs := <-gotMsgsCh
-	if len(msgs) != 2 {
-		t.Fatalf("expected 2 wire messages (SILENT toolResponse + high-res clientContent), got %d", len(msgs))
+	if len(msgs) != 1 {
+		t.Fatalf("expected 1 wire message (BLOCKING toolResponse with FunctionResponse.parts), got %d", len(msgs))
 	}
 
 	frs := msgs[0]["toolResponse"].(map[string]any)["functionResponses"].([]any)
@@ -644,29 +641,20 @@ func TestToolCallsAndMultimodalToolResponses(t *testing.T) {
 	if fr0["id"] != "tc-zoom-1" || fr0["name"] != "zoom" {
 		t.Fatalf("unexpected fr0 header: %v", fr0)
 	}
-	if fr0["response"].(map[string]any)["scheduling"] != "SILENT" {
-		t.Fatalf("expected scheduling=SILENT before high-res clientContent turn, got %v", fr0["response"])
+	if _, hasScheduling := fr0["response"].(map[string]any)["scheduling"]; hasScheduling {
+		t.Fatalf("BLOCKING toolResponse must not set scheduling, got %v", fr0["response"])
 	}
-	if _, hasParts := fr0["parts"]; hasParts {
-		t.Fatalf("NON_BLOCKING toolResponse must not attach low-res parts, got %v", fr0["parts"])
-	}
-
-	cc := msgs[1]["clientContent"].(map[string]any)
-	if cc["turnComplete"] != true {
-		t.Fatalf("expected turnComplete=true on follow-up clientContent, got %v", cc)
-	}
-	turns := cc["turns"].([]any)
-	parts := turns[0].(map[string]any)["parts"].([]any)
-	if len(parts) != 2 {
-		t.Fatalf("expected 2 parts (inlineData + trigger text), got %d", len(parts))
+	parts := fr0["parts"].([]any)
+	if len(parts) != 1 {
+		t.Fatalf("expected 1 JPEG part in FunctionResponse.parts, got %d", len(parts))
 	}
 	inline0 := parts[0].(map[string]any)["inlineData"].(map[string]any)
 	if inline0["mimeType"] != "image/jpeg" {
-		t.Fatalf("expected image/jpeg in clientContent part, got %v", inline0["mimeType"])
+		t.Fatalf("expected image/jpeg in FunctionResponse part, got %v", inline0["mimeType"])
 	}
 	decodedCrop, _ := base64.StdEncoding.DecodeString(inline0["data"].(string))
 	if !bytes.Equal(decodedCrop, cropJPEG) {
-		t.Fatalf("high-res clientContent JPEG mismatch: got %x, want %x", decodedCrop, cropJPEG)
+		t.Fatalf("FunctionResponse.parts JPEG mismatch: got %x, want %x", decodedCrop, cropJPEG)
 	}
 }
 
@@ -1085,8 +1073,13 @@ func TestBuildSetupMessageVADAndFormatScreenUpdateTrigger(t *testing.T) {
 		Mode:      core.LiveModeVoice,
 		VoiceName: "Puck",
 	}, "")
-	if !nonBlocking {
-		t.Fatal("expected nonBlocking=true for gemini-4-live")
+	if nonBlocking {
+		t.Fatal("expected nonBlocking=false (BLOCKING) for gemini-4-live")
+	}
+	if _, extNonBlocking := buildSetupMessage("gemini-3.8-live-extended-thinking", "wss://example.com/v1alpha/ws", core.LiveConnectParams{
+		Mode: core.LiveModeVoice,
+	}, ""); !extNonBlocking {
+		t.Fatal("expected nonBlocking=true for extended-thinking model")
 	}
 	if msg.Setup == nil || msg.Setup.RealtimeInputConfig == nil || msg.Setup.RealtimeInputConfig.AutomaticActivityDetection == nil {
 		t.Fatalf("missing AutomaticActivityDetection in setup: %+v", msg.Setup)
@@ -1112,7 +1105,7 @@ func TestBuildSetupMessageVADAndFormatScreenUpdateTrigger(t *testing.T) {
 			},
 		},
 	})
-	wantPrefix := "Active goal: Export monthly report\nRecent context: user: Export monthly report | agent: Opening reports tab\n"
+	wantPrefix := "Active goal: Export monthly report\nRecent context (continue from current screen, do not repeat completed steps): user: Export monthly report | agent: Opening reports tab\n"
 	if !strings.HasPrefix(got, wantPrefix) {
 		t.Fatalf("trigger missing expected Active goal + Recent context prefix:\ngot:  %q\nwant: %q", got, wantPrefix)
 	}

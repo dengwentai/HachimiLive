@@ -192,7 +192,7 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 	isTranscribe := strings.Contains(lowerModel, "transcribe")
 	isTextOnly := isRobotics || isTranscribe
 	isExtendedThinking := !isTextOnly && strings.Contains(lowerModel, "extended-thinking")
-	nonBlocking := !isTextOnly
+	nonBlocking := isExtendedThinking
 
 	setup := &wireSetup{
 		Model: canonicalModel,
@@ -224,7 +224,10 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 		return wireClientMessage{Setup: setup}, false
 	}
 
-	toolBehavior := ToolBehaviorNonBlocking
+	toolBehavior := ToolBehaviorBlocking
+	if nonBlocking {
+		toolBehavior = ToolBehaviorNonBlocking
+	}
 
 	genCfg := &wireGenerationConfig{
 		ResponseModalities: []string{"AUDIO"},
@@ -381,7 +384,7 @@ func formatScreenUpdateTrigger(responses []core.LiveToolResponse) string {
 		prefixBuf.WriteByte('\n')
 	}
 	if recentContext != "" {
-		prefixBuf.WriteString("Recent context: ")
+		prefixBuf.WriteString("Recent context (continue from current screen, do not repeat completed steps): ")
 		prefixBuf.WriteString(recentContext)
 		prefixBuf.WriteByte('\n')
 	}

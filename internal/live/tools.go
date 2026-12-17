@@ -83,7 +83,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 	return []FunctionDeclaration{
 		{
 			Name:        "batch",
-			Description: "Execute a multi-step same-screen action chunk in one round-trip (e.g. filling multiple form inputs, select_all + typing + clicking submit, or toggling multiple visible controls). Aborts mid-batch automatically if unexpected screen layout change occurs.",
+			Description: "Execute a predictable multi-step sequence on the current screen in one round-trip. Stop the batch at any action that may change screen state unpredictably.",
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",
