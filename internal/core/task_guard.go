@@ -16,6 +16,8 @@ const (
 const (
 	maxPinnedConstraints = 3
 	maxPinnedGoalRunes   = 240
+	maxMemoryEntries     = 6
+	maxMemoryEntryRunes  = 120
 	axCacheTTL           = 1000 * time.Millisecond
 )
 
@@ -129,4 +131,50 @@ func (c *axCache) Set(snap AXSnapshot, now time.Time) {
 
 func (c *axCache) Invalidate() {
 	*c = axCache{}
+}
+
+type memoryTurn struct {
+	Role string
+	Text string
+}
+
+type sessionMemory struct {
+	entries []memoryTurn
+}
+
+func (m *sessionMemory) Record(role, text string) {
+	role = strings.TrimSpace(role)
+	text = strings.Join(strings.Fields(text), " ")
+	if role == "" || text == "" {
+		return
+	}
+	runes := []rune(text)
+	if len(runes) > maxMemoryEntryRunes {
+		text = string(runes[:maxMemoryEntryRunes-3]) + "..."
+	}
+	if n := len(m.entries); n > 0 {
+		last := m.entries[n-1]
+		if last.Role == role && last.Text == text {
+			return
+		}
+	}
+	m.entries = append(m.entries, memoryTurn{Role: role, Text: text})
+	if len(m.entries) > maxMemoryEntries {
+		m.entries = append([]memoryTurn(nil), m.entries[len(m.entries)-maxMemoryEntries:]...)
+	}
+}
+
+func (m *sessionMemory) Format() string {
+	if len(m.entries) == 0 {
+		return ""
+	}
+	parts := make([]string, len(m.entries))
+	for i, e := range m.entries {
+		parts[i] = e.Role + ": " + e.Text
+	}
+	return strings.Join(parts, " | ")
+}
+
+func (m *sessionMemory) Reset() {
+	m.entries = nil
 }

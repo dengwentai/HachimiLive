@@ -174,7 +174,10 @@ func TestSetupHandshakeGemini4LiveAndExtendedThinking(t *testing.T) {
 		t.Fatalf("expected thinkingConfig omitted for gemini-4-live native thinking, got %v", gen1["thinkingConfig"])
 	}
 	rtCfg1 := s1["realtimeInputConfig"].(map[string]any)["automaticActivityDetection"].(map[string]any)
-	if rtCfg1["startOfSpeechSensitivity"] != "START_SENSITIVITY_LOW" || rtCfg1["prefixPaddingMs"] != float64(200) || rtCfg1["silenceDurationMs"] != float64(600) {
+	if rtCfg1["startOfSpeechSensitivity"] != "START_SENSITIVITY_LOW" ||
+		rtCfg1["endOfSpeechSensitivity"] != "END_SENSITIVITY_HIGH" ||
+		rtCfg1["prefixPaddingMs"] != float64(200) ||
+		rtCfg1["silenceDurationMs"] != float64(500) {
 		t.Fatalf("unexpected automaticActivityDetection: %v", rtCfg1)
 	}
 	speech1 := gen1["speechConfig"].(map[string]any)["voiceConfig"].(map[string]any)["prebuiltVoiceConfig"].(map[string]any)
@@ -1074,5 +1077,60 @@ func TestDialerFallsBackToColdConnectOnStaleResumptionHandle(t *testing.T) {
 	}
 	if remaining := dialer.getResumptionHandle(rKey); remaining != "" {
 		t.Fatalf("stale handle was not cleared: got %q", remaining)
+	}
+}
+
+func TestBuildSetupMessageVADAndFormatScreenUpdateTrigger(t *testing.T) {
+	msg, nonBlocking := buildSetupMessage("gemini-4-live", "wss://example.com/v1alpha/ws", core.LiveConnectParams{
+		Mode:      core.LiveModeVoice,
+		VoiceName: "Puck",
+	}, "")
+	if !nonBlocking {
+		t.Fatal("expected nonBlocking=true for gemini-4-live")
+	}
+	if msg.Setup == nil || msg.Setup.RealtimeInputConfig == nil || msg.Setup.RealtimeInputConfig.AutomaticActivityDetection == nil {
+		t.Fatalf("missing AutomaticActivityDetection in setup: %+v", msg.Setup)
+	}
+	vad := msg.Setup.RealtimeInputConfig.AutomaticActivityDetection
+	if vad.StartOfSpeechSensitivity != "START_SENSITIVITY_LOW" ||
+		vad.EndOfSpeechSensitivity != "END_SENSITIVITY_HIGH" ||
+		vad.PrefixPaddingMs != 200 ||
+		vad.SilenceDurationMs != 500 {
+		t.Fatalf("unexpected VAD config: %+v", vad)
+	}
+
+	got := formatScreenUpdateTrigger([]core.LiveToolResponse{
+		{
+			ID:   "tc-1",
+			Name: "click",
+			Response: map[string]any{
+				"pinned_goal":    "Export monthly report",
+				"recent_context": "user: Export monthly report | agent: Opening reports tab",
+				"frame_epoch":    uint64(7),
+				"delta_ms":       int64(420),
+				"frame_status":   "STATIC",
+			},
+		},
+	})
+	wantPrefix := "Active goal: Export monthly report\nRecent context: user: Export monthly report | agent: Opening reports tab\n"
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Fatalf("trigger missing expected Active goal + Recent context prefix:\ngot:  %q\nwant: %q", got, wantPrefix)
+	}
+	if !strings.Contains(got, "after click (frame #7, +420ms, frame_status=STATIC).") {
+		t.Fatalf("trigger missing monotonic temporal anchor hints: %q", got)
+	}
+
+	gotFloat := formatScreenUpdateTrigger([]core.LiveToolResponse{
+		{
+			ID:   "tc-2",
+			Name: "wait_screen",
+			Response: map[string]any{
+				"frame_epoch": float64(12),
+				"delta_ms":    float64(0),
+			},
+		},
+	})
+	if !strings.Contains(gotFloat, "after wait_screen (frame #12, +0ms).") {
+		t.Fatalf("trigger did not handle float64 frame_epoch/delta_ms: %q", gotFloat)
 	}
 }

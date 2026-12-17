@@ -39,6 +39,7 @@ type wireRealtimeInputConfig struct {
 
 type wireAutomaticActivityDetection struct {
 	StartOfSpeechSensitivity string `json:"startOfSpeechSensitivity,omitempty"`
+	EndOfSpeechSensitivity   string `json:"endOfSpeechSensitivity,omitempty"`
 	PrefixPaddingMs          int    `json:"prefixPaddingMs,omitempty"`
 	SilenceDurationMs        int    `json:"silenceDurationMs,omitempty"`
 }
@@ -211,9 +212,9 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 			genCfg.MediaResolution = "MEDIA_RESOLUTION_HIGH"
 			setup.Tools = CUATools(ToolBehaviorBlocking)
 			setup.ContextWindowCompression = &wireContextWindowCompression{
-		TriggerTokens: "32000",
-		SlidingWindow: &wireContextCompressionWindow{TargetTokens: "16000"},
-	}
+				TriggerTokens: "32000",
+				SlidingWindow: &wireContextCompressionWindow{TargetTokens: "16000"},
+			}
 		}
 		setup.GenerationConfig = genCfg
 		setup.InputAudioTranscription = &wireEmptyObject{}
@@ -243,8 +244,9 @@ func buildSetupMessage(model, wsURL string, params core.LiveConnectParams, resum
 	setup.RealtimeInputConfig = &wireRealtimeInputConfig{
 		AutomaticActivityDetection: &wireAutomaticActivityDetection{
 			StartOfSpeechSensitivity: "START_SENSITIVITY_LOW",
+			EndOfSpeechSensitivity:   "END_SENSITIVITY_HIGH",
 			PrefixPaddingMs:          200,
-			SilenceDurationMs:        600,
+			SilenceDurationMs:        500,
 		},
 	}
 
@@ -336,26 +338,65 @@ func collectResponseJPEGs(responses []core.LiveToolResponse) [][]byte {
 	return out
 }
 
+func extractInt64Field(m map[string]any, key string) (int64, bool) {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	case uint64:
+		return int64(n), true
+	case float64:
+		return int64(n), true
+	}
+	return 0, false
+}
+
 func formatScreenUpdateTrigger(responses []core.LiveToolResponse) string {
 	var pinnedGoal string
+	var recentContext string
 	for _, r := range responses {
 		if r.Response == nil {
 			continue
 		}
-		if pg, ok := r.Response["pinned_goal"].(string); ok && strings.TrimSpace(pg) != "" {
-			pinnedGoal = strings.TrimSpace(pg)
-			break
+		if pinnedGoal == "" {
+			if pg, ok := r.Response["pinned_goal"].(string); ok && strings.TrimSpace(pg) != "" {
+				pinnedGoal = strings.TrimSpace(pg)
+			}
+		}
+		if recentContext == "" {
+			if rc, ok := r.Response["recent_context"].(string); ok && strings.TrimSpace(rc) != "" {
+				recentContext = strings.TrimSpace(rc)
+			}
 		}
 	}
-	prefix := ""
+	var prefixBuf strings.Builder
 	if pinnedGoal != "" {
-		prefix = "Active goal: " + pinnedGoal + "\n"
+		prefixBuf.WriteString("Active goal: ")
+		prefixBuf.WriteString(pinnedGoal)
+		prefixBuf.WriteByte('\n')
 	}
+	if recentContext != "" {
+		prefixBuf.WriteString("Recent context: ")
+		prefixBuf.WriteString(recentContext)
+		prefixBuf.WriteByte('\n')
+	}
+	prefix := prefixBuf.String()
 	for _, r := range responses {
 		if r.Response == nil {
 			continue
 		}
 		var hints []string
+		if epoch, ok := extractInt64Field(r.Response, "frame_epoch"); ok && epoch > 0 {
+			hints = append(hints, fmt.Sprintf("frame #%d", epoch))
+		}
+		if deltaMs, ok := extractInt64Field(r.Response, "delta_ms"); ok && deltaMs >= 0 {
+			hints = append(hints, fmt.Sprintf("+%dms", deltaMs))
+		}
 		if hold, ok := r.Response["hold_done"].(bool); ok && hold {
 			hints = append(hints, "done_held_verify_screen")
 		}

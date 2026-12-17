@@ -106,12 +106,17 @@ type Orchestrator struct {
 
 	hasActiveTask bool
 	guard         taskGuard
+	memory        sessionMemory
 	axCache       axCache
 
 	screenW int
 	screenH int
 
 	reconnectAttempts int
+	reconnectWhenIdle bool
+	peakPromptTokens  int
+	needsGoalReanchor bool
+	lastFrameSentAt   time.Time
 
 	pending *pendingApproval
 
@@ -233,6 +238,7 @@ func (o *Orchestrator) SubmitInstruction(instruction string) error {
 	o.frameEpoch++
 	o.hasActiveTask = true
 	o.guard.Start(trimmed)
+	o.memory.Record("user", trimmed)
 	o.pending = nil
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
@@ -278,6 +284,7 @@ func (o *Orchestrator) Steer(instruction string) error {
 	o.frameEpoch++
 	o.hasActiveTask = true
 	o.guard.AddConstraint(trimmed)
+	o.memory.Record("user", trimmed)
 	o.pending = nil
 	o.reconnectAttempts = 0
 	o.hasAXHash = false
@@ -518,7 +525,12 @@ func (o *Orchestrator) ClearSession() {
 	o.pending = nil
 	o.hasActiveTask = false
 	o.guard.Reset()
+	o.memory.Reset()
 	o.reconnectAttempts = 0
+	o.reconnectWhenIdle = false
+	o.peakPromptTokens = 0
+	o.needsGoalReanchor = false
+	o.lastFrameSentAt = time.Time{}
 	o.hasAXHash = false
 	o.axCache.Invalidate()
 	o.deadClicks.Reset()
@@ -787,6 +799,7 @@ func (o *Orchestrator) Close() {
 	o.pending = nil
 	o.hasActiveTask = false
 	o.guard.Reset()
+	o.memory.Reset()
 	o.axCache.Invalidate()
 	o.state = StateIdle
 	o.mu.Unlock()
@@ -875,6 +888,10 @@ func (o *Orchestrator) ensureSession(ctx context.Context) (LiveSession, uint64, 
 	o.sessionHasVideoFrame = false
 	o.hasWatchHash = false
 	o.lastWatchTime = time.Time{}
+	o.peakPromptTokens = 0
+	o.needsGoalReanchor = false
+	o.reconnectWhenIdle = false
+	o.lastFrameSentAt = time.Time{}
 	o.mu.Unlock()
 
 	go o.readSessionLoop(sess, gen)
@@ -983,10 +1000,19 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		o.mu.Unlock()
 		return false
 	}
+	if ev.GoAwayTimeLeftMs > 0 {
+		o.reconnectWhenIdle = true
+	}
 	var usageEv *OrchestratorEvent
 	if ev.PromptTokens > 0 || ev.ResponseTokens > 0 || ev.CachedTokens > 0 {
 		if ev.PromptTokens > 0 {
 			o.lastPromptTokens = ev.PromptTokens
+			if o.peakPromptTokens >= 12000 && ev.PromptTokens*100 <= o.peakPromptTokens*75 {
+				o.needsGoalReanchor = true
+				o.peakPromptTokens = ev.PromptTokens
+			} else if ev.PromptTokens > o.peakPromptTokens {
+				o.peakPromptTokens = ev.PromptTokens
+			}
 		}
 		if ev.CachedTokens > 0 {
 			o.lastCachedTokens = ev.CachedTokens
@@ -1023,6 +1049,7 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 			} else {
 				o.guard.AddConstraint(text)
 			}
+			o.memory.Record("user", text)
 			o.deadClicks.Reset()
 			o.wrongClick.Clear()
 			voiceUserEv := o.snapshotEventLocked("voice_user")
@@ -1038,6 +1065,7 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	if text := strings.TrimSpace(ev.OutputTranscription); text != "" {
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
+			o.memory.Record("agent", text)
 			voiceAgentEv := o.snapshotEventLocked("voice_agent")
 			voiceAgentEv.TranscriptRole = "agent"
 			voiceAgentEv.Message = text
@@ -1086,6 +1114,7 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 	if ev.TurnComplete {
 		var turnEv *OrchestratorEvent
 		var nudgeGoal string
+		shouldGoAwayReconnect := false
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
 			if o.hasActiveTask &&
@@ -1106,6 +1135,9 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 				e := o.snapshotEventLocked("state")
 				turnEv = &e
 			}
+			if o.reconnectWhenIdle && !o.hasActiveTask && o.state == StateWatching {
+				shouldGoAwayReconnect = true
+			}
 		}
 		o.mu.Unlock()
 		if turnEv != nil {
@@ -1113,6 +1145,9 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 		}
 		if nudgeGoal != "" {
 			go o.nudgeContinuation(sess, sessGen, nudgeGoal)
+		}
+		if shouldGoAwayReconnect && o.maybeReconnectOnGoAway(sessGen) {
+			return false
 		}
 	}
 
@@ -1408,12 +1443,62 @@ func (o *Orchestrator) executeToolBatch(
 		o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 
 	case toolKindWaitScreen:
-		if dec.waitMs > 0 && !sleepWithContext(ctx, time.Duration(dec.waitMs)*time.Millisecond) {
-			return
+		var frame FrameBundle
+		usedDriverWait := false
+		if o.driver != nil && dec.waitMs > 0 {
+			o.mu.Lock()
+			if o.closed || ctx.Err() != nil || o.frameEpoch != epoch || o.sessionGen != sessGen {
+				o.mu.Unlock()
+				return
+			}
+			o.nextChunkID++
+			chunkID := o.nextChunkID
+			o.activeChunk = chunkID
+			o.mu.Unlock()
+
+			res, err := o.driver.ExecuteChunk(ctx, ExecuteChunkRequest{
+				ChunkID: chunkID,
+				Actions: []Action{{A: "wait", MS: dec.waitMs}},
+			})
+
+			o.mu.Lock()
+			if o.activeChunk == chunkID {
+				o.activeChunk = 0
+			}
+			o.mu.Unlock()
+
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				usedDriverWait = true
+				frame = res.Frame
+				if frame.Width > 0 && frame.Height > 0 {
+					o.mu.Lock()
+					o.screenW = frame.Width
+					o.screenH = frame.Height
+					o.mu.Unlock()
+				}
+				if frame.Status == "" {
+					frame.Status = FrameStatic
+				}
+			}
 		}
-		frame, _ := o.captureFrame(ctx, "latest", nil)
-		if ctx.Err() != nil {
-			return
+		if !usedDriverWait {
+			if dec.waitMs > 0 && !sleepWithContext(ctx, time.Duration(dec.waitMs)*time.Millisecond) {
+				return
+			}
+			frame, _ = o.captureFrame(ctx, "latest", nil)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		jpegs := nonEmptyFrames(frame)
+		if usedDriverWait && len(jpegs) == 0 {
+			if fallbackFrame, capErr := o.captureFrame(ctx, "latest", nil); capErr == nil {
+				frame.PNGs = fallbackFrame.PNGs
+				jpegs = nonEmptyFrames(frame)
+			}
 		}
 		o.mu.Lock()
 		o.guard.OnStepOutcome(false)
@@ -1421,7 +1506,6 @@ func (o *Orchestrator) executeToolBatch(
 			o.axCache.Invalidate()
 		}
 		o.mu.Unlock()
-		jpegs := nonEmptyFrames(frame)
 		includeAX := frame.Status != FrameNoChange
 		resp := o.buildResponseMap(ctx, sessGen, map[string]any{
 			"ok":        true,
@@ -1809,9 +1893,23 @@ func (o *Orchestrator) finishToolTurn(
 		o.mu.Unlock()
 		return
 	}
+	hasFrame := false
 	for _, jpg := range jpegs {
 		if len(jpg) > 0 {
+			hasFrame = true
 			o.recordSentFrameLocked(jpg)
+		}
+	}
+	if hasFrame {
+		now := time.Now()
+		var deltaMs int64
+		if !o.lastFrameSentAt.IsZero() {
+			deltaMs = now.Sub(o.lastFrameSentAt).Milliseconds()
+		}
+		o.lastFrameSentAt = now
+		if respMap != nil {
+			respMap["frame_epoch"] = epoch
+			respMap["delta_ms"] = deltaMs
 		}
 	}
 	o.actCancel = nil
@@ -1835,6 +1933,9 @@ func (o *Orchestrator) finishToolTurn(
 	if dec.kind == toolKindDone && nextState == StateIdle {
 		o.hasActiveTask = false
 		o.guard.Reset()
+		if dec.text != "" {
+			o.memory.Record("agent", dec.text)
+		}
 	}
 	o.state = nextState
 
@@ -1955,6 +2056,9 @@ func (o *Orchestrator) finishToolTurn(
 	if errEv != nil {
 		o.deliverEvent(*errEv)
 	}
+	if dec.kind == toolKindDone && nextState == StateIdle {
+		o.maybeReconnectOnGoAway(sessGen)
+	}
 }
 
 func (o *Orchestrator) probeHighRisk(ctx context.Context, actions []Action) (Action, string, bool) {
@@ -2013,9 +2117,17 @@ func (o *Orchestrator) buildResponseMap(ctx context.Context, _ uint64, base map[
 	}
 	o.mu.Lock()
 	pinned := o.guard.PinnedGoal()
+	var recentContext string
+	if o.needsGoalReanchor && o.hasActiveTask {
+		o.needsGoalReanchor = false
+		recentContext = o.memory.Format()
+	}
 	o.mu.Unlock()
 	if pinned != "" {
 		out["pinned_goal"] = pinned
+	}
+	if recentContext != "" {
+		out["recent_context"] = recentContext
 	}
 	if includeAX {
 		if axText := o.captureNormalizedAX(ctx); axText != "" {
@@ -2137,6 +2249,32 @@ func (o *Orchestrator) detachSessionLocked() LiveSession {
 	return sess
 }
 
+func (o *Orchestrator) maybeReconnectOnGoAway(sessGen uint64) bool {
+	o.mu.Lock()
+	if o.closed || o.sessionGen != sessGen || !o.reconnectWhenIdle || o.hasActiveTask {
+		o.mu.Unlock()
+		return false
+	}
+	if o.warmCancel != nil {
+		o.warmCancel()
+		o.warmCancel = nil
+	}
+	o.reconnectWhenIdle = false
+	oldSess := o.detachSessionLocked()
+	if o.state != StateHumanActive {
+		o.state = StateIdle
+	}
+	stateEv := o.snapshotEventLocked("state")
+	o.mu.Unlock()
+
+	if oldSess != nil {
+		_ = oldSess.Close()
+	}
+	o.deliverEvent(stateEv)
+	go o.WarmStart()
+	return true
+}
+
 func (o *Orchestrator) recoverActiveSession() {
 	ctx := context.Background()
 	sess, sessGen, err := o.ensureSession(ctx)
@@ -2173,9 +2311,14 @@ func (o *Orchestrator) recoverActiveSession() {
 		o.recordSentFrameLocked(jpeg)
 	}
 	taskSnap := o.guard.PinnedGoal()
+	recentCtx := o.memory.Format()
 	o.mu.Unlock()
 
-	payload := formatInstructionPayload("Session reconnected. Continue from current screen: "+taskSnap, axText)
+	resumePrompt := "Session reconnected. Continue from current screen: " + taskSnap
+	if recentCtx != "" {
+		resumePrompt += "\nRecent context: " + recentCtx
+	}
+	payload := formatInstructionPayload(resumePrompt, axText)
 	if sendErr := sess.SendInitialTurn(ctx, jpeg, payload); sendErr != nil {
 		o.emitError(sendErr.Error())
 	}

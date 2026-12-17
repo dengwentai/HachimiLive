@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -164,19 +165,19 @@ func (d *fakeLiveDialer) latestSession() *fakeLiveSession {
 }
 
 type fakeDriver struct {
-	mu             sync.Mutex
-	width          int
-	height         int
-	captureJPEG    []byte
-	zoomCaptureBox *NormBox
+	mu              sync.Mutex
+	width           int
+	height          int
+	captureJPEG     []byte
+	zoomCaptureBox  *NormBox
 	axSnap          AXSnapshot
 	axSnapshotCalls int
 	elements        map[[2]int]ElementInfo
-	chunks         []ExecuteChunkRequest
-	canceledChunks []uint64
-	windows        []WindowSummary
-	movedWindows   []uint32
-	launchedApps   []string
+	chunks          []ExecuteChunkRequest
+	canceledChunks  []uint64
+	windows         []WindowSummary
+	movedWindows    []uint32
+	launchedApps    []string
 
 	executeHook func(ctx context.Context, req ExecuteChunkRequest) (ChunkResult, error)
 	chunkEnter  chan uint64
@@ -1940,5 +1941,343 @@ func TestStandbyEOFTransitionsSilentlyWithoutErrorEvent(t *testing.T) {
 	}
 }
 
+func TestGoAwaySeamlessIdleReconnect(t *testing.T) {
+	t.Run("ActiveTaskCompletesBeforeReconnect", func(t *testing.T) {
+		dialer := &fakeLiveDialer{}
+		drv := newFakeDriver()
+		collector := newEventCollector()
 
+		orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+		defer orch.Close()
 
+		if err := orch.SubmitInstruction("Finish form submission"); err != nil {
+			t.Fatalf("SubmitInstruction: %v", err)
+		}
+		sess1 := dialer.latestSession()
+		sess1.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+		sess1.eventsCh <- LiveServerEvent{GoAwayTimeLeftMs: 5000}
+		sess1.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{{
+				ID:   "click-during-goaway",
+				Name: "click",
+				Args: map[string]any{"x": 200, "y": 300},
+			}},
+		}
+		sess1.waitFor(t, "click response during GoAway", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+		if dialer.count() != 1 {
+			t.Fatalf("GoAway during active task must not reconnect early; dial count = %d", dialer.count())
+		}
+		if !orch.HasActiveTask() {
+			t.Fatal("GoAway during active task must not clear active task")
+		}
+
+		sess1.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{{
+				ID:   "done-after-goaway",
+				Name: "done",
+				Args: map[string]any{"summary": "Form submitted"},
+			}},
+		}
+		collector.waitForType(t, "done")
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sess1.mu.Lock()
+			s1Closed := sess1.closed
+			sess1.mu.Unlock()
+			if s1Closed && dialer.count() == 2 && orch.LiveConnected() && orch.State() == StateWatching {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		sess1.mu.Lock()
+		s1Closed := sess1.closed
+		sess1.mu.Unlock()
+		if !s1Closed {
+			t.Fatal("expiring session was not closed after done")
+		}
+		if dialer.count() != 2 {
+			t.Fatalf("expected fresh WarmStart session after done on GoAway, got dial count = %d", dialer.count())
+		}
+		if !orch.LiveConnected() || orch.State() != StateWatching {
+			t.Fatalf("expected connected StateWatching after GoAway reconnect, got connected=%v state=%s", orch.LiveConnected(), orch.State())
+		}
+	})
+
+	t.Run("IdleWatchingTurnCompleteReconnect", func(t *testing.T) {
+		dialer := &fakeLiveDialer{}
+		drv := newFakeDriver()
+		collector := newEventCollector()
+
+		cfg := DefaultLiveConfig()
+		cfg.Mode = LiveModeVoice
+		orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+		defer orch.Close()
+
+		orch.WarmStart()
+		deadline := time.Now().Add(2 * time.Second)
+		for (orch.State() != StateWatching || !orch.LiveConnected()) && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if orch.State() != StateWatching || !orch.LiveConnected() {
+			t.Fatalf("WarmStart failed: state=%s connected=%v", orch.State(), orch.LiveConnected())
+		}
+
+		sess1 := dialer.latestSession()
+		sess1.eventsCh <- LiveServerEvent{
+			GoAwayTimeLeftMs: 5000,
+			TurnComplete:     true,
+		}
+
+		deadline = time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sess1.mu.Lock()
+			s1Closed := sess1.closed
+			sess1.mu.Unlock()
+			if s1Closed && dialer.count() == 2 && orch.LiveConnected() && orch.State() == StateWatching {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		sess1.mu.Lock()
+		s1Closed := sess1.closed
+		sess1.mu.Unlock()
+		if !s1Closed {
+			t.Fatal("idle expiring session was not closed on TurnComplete")
+		}
+		if dialer.count() != 2 {
+			t.Fatalf("expected reconnect dial count = 2 on idle TurnComplete GoAway, got %d", dialer.count())
+		}
+	})
+}
+
+func TestSlidingWindowCompressionReanchorsGoalAndMemory(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Download Q4 invoice PDF"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess.eventsCh <- LiveServerEvent{
+		OutputTranscription: "Opening billing portal now",
+		PromptTokens:        20000,
+	}
+	collector.waitForType(t, "voice_agent")
+
+	sess.eventsCh <- LiveServerEvent{
+		PromptTokens: 12000,
+		ToolCalls: []LiveToolCall{{
+			ID:   "post-compress-1",
+			Name: "click",
+			Args: map[string]any{"x": 400, "y": 400},
+		}},
+	}
+	sess.waitFor(t, "post-compression click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	sess.mu.Lock()
+	resp1 := sess.toolResps[0][0].Response
+	sess.mu.Unlock()
+	if pg, _ := resp1["pinned_goal"].(string); !strings.Contains(pg, "Download Q4 invoice PDF") {
+		t.Fatalf("expected pinned_goal after compression drop, got %+v", resp1)
+	}
+	rc, _ := resp1["recent_context"].(string)
+	if !strings.Contains(rc, "user: Download Q4 invoice PDF") || !strings.Contains(rc, "agent: Opening billing portal now") {
+		t.Fatalf("expected recent_context with user+agent turns after >25%% token drop, got %q", rc)
+	}
+
+	sess.eventsCh <- LiveServerEvent{
+		PromptTokens: 13000,
+		ToolCalls: []LiveToolCall{{
+			ID:   "post-compress-2",
+			Name: "click",
+			Args: map[string]any{"x": 450, "y": 450},
+		}},
+	}
+	sess.waitFor(t, "second click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+
+	sess.mu.Lock()
+	resp2 := sess.toolResps[1][0].Response
+	sess.mu.Unlock()
+	if _, hasRC := resp2["recent_context"]; hasRC {
+		t.Fatalf("recent_context should only attach once per compression event, got %+v", resp2)
+	}
+}
+
+func TestColdReconnectReplaysSessionMemory(t *testing.T) {
+	var mem sessionMemory
+	mem.Record("user", "repeat me")
+	mem.Record("user", "repeat me")
+	if got := mem.Format(); got != "user: repeat me" {
+		t.Fatalf("expected adjacent duplicate to be deduped, got %q", got)
+	}
+	for i := 0; i < 8; i++ {
+		mem.Record("agent", string(rune('0'+i))+":"+strings.Repeat("a", 150))
+	}
+	formatted := mem.Format()
+	if strings.Count(formatted, " | ") != 5 {
+		t.Fatalf("expected ring buffer of 6 entries (5 separators), got %q", formatted)
+	}
+	if strings.Contains(formatted, "user: repeat me") || !strings.Contains(formatted, "agent: 7:") {
+		t.Fatalf("expected ring buffer to keep last 6 entries, got %q", formatted)
+	}
+	for _, seg := range strings.Split(formatted, " | ") {
+		textPart := strings.TrimPrefix(seg, "agent: ")
+		if len([]rune(textPart)) > maxMemoryEntryRunes {
+			t.Fatalf("memory entry exceeded %d runes: %d", maxMemoryEntryRunes, len([]rune(textPart)))
+		}
+	}
+
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Prepare release notes"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess1 := dialer.latestSession()
+	sess1.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess1.eventsCh <- LiveServerEvent{OutputTranscription: "Drafting changelog entries"}
+	collector.waitForType(t, "voice_agent")
+
+	if err := orch.Steer("Include macOS sidecar fixes"); err != nil {
+		t.Fatalf("Steer: %v", err)
+	}
+	sess1.waitFor(t, "steer text", func(s *fakeLiveSession) bool { return len(s.texts) == 1 })
+
+	sess1.eventsCh <- LiveServerEvent{Err: io.EOF}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for dialer.count() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if dialer.count() != 2 {
+		t.Fatalf("expected cold reconnect dial count = 2, got %d", dialer.count())
+	}
+
+	sess2 := dialer.latestSession()
+	sess2.waitFor(t, "reconnected initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+	sess2.mu.Lock()
+	replayText := sess2.initialTurns[0].Text
+	sess2.mu.Unlock()
+
+	if !strings.Contains(replayText, "Prepare release notes") ||
+		!strings.Contains(replayText, "Recent context:") ||
+		!strings.Contains(replayText, "agent: Drafting changelog entries") ||
+		!strings.Contains(replayText, "user: Include macOS sidecar fixes") {
+		t.Fatalf("cold reconnect payload missing memory replay: %q", replayText)
+	}
+
+	orch.ClearSession()
+	orch.mu.Lock()
+	clearedMem := orch.memory.Format()
+	orch.mu.Unlock()
+	if clearedMem != "" {
+		t.Fatalf("ClearSession must reset sessionMemory, got %q", clearedMem)
+	}
+}
+
+func TestEventDrivenWaitScreenAndTemporalAnchors(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	collector := newEventCollector()
+
+	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Wait for build to settle then click OK"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "wait-1",
+			Name: "wait_screen",
+			Args: map[string]any{"ms": 1500},
+		}},
+	}
+	sess.waitFor(t, "wait_screen tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+
+	drv.mu.Lock()
+	if len(drv.chunks) != 1 {
+		drv.mu.Unlock()
+		t.Fatalf("expected wait_screen to delegate to ExecuteChunk, got %d chunks", len(drv.chunks))
+	}
+	waitChunk := drv.chunks[0]
+	drv.mu.Unlock()
+
+	if waitChunk.HumanIdleMs != 0 || len(waitChunk.Actions) != 1 || waitChunk.Actions[0].A != "wait" || waitChunk.Actions[0].MS != 1500 {
+		t.Fatalf("unexpected wait ExecuteChunkRequest: %+v", waitChunk)
+	}
+
+	sess.mu.Lock()
+	waitResp := sess.toolResps[0][0].Response
+	sess.mu.Unlock()
+	epoch1, okEpoch1 := waitResp["frame_epoch"].(uint64)
+	delta1, okDelta1 := waitResp["delta_ms"].(int64)
+	if !okEpoch1 || epoch1 == 0 || !okDelta1 || delta1 != 0 {
+		t.Fatalf("expected first frame_epoch>0 and delta_ms=0 on wait_screen response, got %+v", waitResp)
+	}
+
+	time.Sleep(15 * time.Millisecond)
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "click-2",
+			Name: "click",
+			Args: map[string]any{"x": 500, "y": 500},
+		}},
+	}
+	sess.waitFor(t, "second tool response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+
+	sess.mu.Lock()
+	clickResp := sess.toolResps[1][0].Response
+	sess.mu.Unlock()
+	epoch2, okEpoch2 := clickResp["frame_epoch"].(uint64)
+	delta2, okDelta2 := clickResp["delta_ms"].(int64)
+	if !okEpoch2 || epoch2 <= epoch1 || !okDelta2 || delta2 < 10 {
+		t.Fatalf("expected monotonic frame_epoch (%d > %d) and delta_ms >= 10 (got %d) on second tool response: %+v", epoch2, epoch1, delta2, clickResp)
+	}
+
+	drv.mu.Lock()
+	drv.executeHook = func(_ context.Context, _ ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{}, errors.New("sidecar wait unsupported")
+	}
+	drv.mu.Unlock()
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "wait-fallback-3",
+			Name: "wait_screen",
+			Args: map[string]any{"ms": 10},
+		}},
+	}
+	sess.waitFor(t, "fallback wait_screen response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 3 })
+
+	sess.mu.Lock()
+	fbResp := sess.toolResps[2][0]
+	sess.mu.Unlock()
+	if fbResp.Response["ok"] != true || len(fbResp.JPEGs) != 1 {
+		t.Fatalf("wait_screen fallback failed on ExecuteChunk error: %+v", fbResp)
+	}
+	epoch3, okEpoch3 := fbResp.Response["frame_epoch"].(uint64)
+	if !okEpoch3 || epoch3 <= epoch2 {
+		t.Fatalf("expected monotonic frame_epoch on fallback wait_screen (%d > %d): %+v", epoch3, epoch2, fbResp.Response)
+	}
+}
