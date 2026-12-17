@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -113,5 +114,22 @@ func TestResolveDotEnvPathBundleRelative(t *testing.T) {
 	got = resolveDotEnvPathFrom("custom.env", emptyWorkDir, exePath)
 	if got != "custom.env" {
 		t.Fatalf("expected explicit env path to win, got %q", got)
+	}
+}
+
+func TestComputeWindowDimensionsMatchesDisplayAspect(t *testing.T) {
+	w, h, minW, minH, aspect := computeWindowDimensions(1920, 1080)
+	if w != 1440 || h != 810 || minW != 880 || minH != 495 || math.Abs(aspect-16.0/9.0) > 1e-6 {
+		t.Fatalf("16:9 unexpected: w=%d h=%d minW=%d minH=%d aspect=%f", w, h, minW, minH, aspect)
+	}
+
+	w1610, h1610, minW1610, minH1610, aspect1610 := computeWindowDimensions(2560, 1600)
+	if w1610 != 1440 || h1610 != 900 || minW1610 != 880 || minH1610 != 550 || math.Abs(aspect1610-1.6) > 1e-6 {
+		t.Fatalf("16:10 unexpected: w=%d h=%d minW=%d minH=%d aspect=%f", w1610, h1610, minW1610, minH1610, aspect1610)
+	}
+
+	wDef, hDef, _, _, _ := computeWindowDimensions(0, 0)
+	if wDef != 1440 || hDef != 810 {
+		t.Fatalf("zero display fallback unexpected: w=%d h=%d", wDef, hDef)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -165,15 +166,37 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
+		disp := svc.GetStatus().Display
+		winW, winH, minW, minH, aspect := computeWindowDimensions(disp.Width, disp.Height)
+		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "HachimiLive",
-			Width:           1440,
-			Height:          810,
-			MinWidth:        880,
-			MinHeight:       520,
+			Width:           winW,
+			Height:          winH,
+			MinWidth:        minW,
+			MinHeight:       minH,
+			UseContentSize:  true,
 			BackgroundColor: "#0b0c0e",
 			URL:             windowURL,
 			Page:            pageOpts,
+		})
+		win.SetAspectRatio(aspect)
+
+		lastAspect := aspect
+		svc.setDisplayResizeHook(func(w, h int) {
+			if w <= 0 || h <= 0 {
+				return
+			}
+			nextAspect := float64(w) / float64(h)
+			if math.Abs(nextAspect-lastAspect) < 0.005 {
+				return
+			}
+			lastAspect = nextAspect
+			curW, _ := win.ContentSize()
+			if curW <= 0 {
+				curW = winW
+			}
+			win.SetAspectRatio(nextAspect)
+			win.SetContentSize(curW, int(math.Round(float64(curW)/nextAspect)))
 		})
 	})
 
@@ -224,6 +247,19 @@ func runPreflightCheck() int {
 		return 1
 	}
 	return 0
+}
+
+func computeWindowDimensions(displayW, displayH int) (width, height, minW, minH int, aspect float64) {
+	if displayW <= 0 || displayH <= 0 {
+		displayW = virtualWidth
+		displayH = virtualHeight
+	}
+	aspect = float64(displayW) / float64(displayH)
+	width = 1440
+	height = int(math.Round(float64(width) / aspect))
+	minW = 880
+	minH = int(math.Round(float64(minW) / aspect))
+	return width, height, minW, minH, aspect
 }
 
 func startLoopbackAppServer(handler http.Handler) (string, func(), error) {

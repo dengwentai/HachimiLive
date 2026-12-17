@@ -82,6 +82,7 @@ type HachimiService struct {
 	traceDir        string
 	openSettingsFn  func(string) error
 	installVDDFn    func(context.Context) error
+	displayResizeFn func(int, int)
 	vddPollInterval time.Duration
 }
 
@@ -130,6 +131,17 @@ func (s *HachimiService) setDriver(drv driver.DisplayDriver, info driver.Display
 		s.vddInstalled = true
 		s.vddLastErr = ""
 	}
+	resizeFn := s.displayResizeFn
+	s.mu.Unlock()
+
+	if resizeFn != nil && info.Width > 0 && info.Height > 0 {
+		resizeFn(info.Width, info.Height)
+	}
+}
+
+func (s *HachimiService) setDisplayResizeHook(fn func(int, int)) {
+	s.mu.Lock()
+	s.displayResizeFn = fn
 	s.mu.Unlock()
 }
 
