@@ -626,7 +626,11 @@ public final class WindowManager: @unchecked Sendable {
         return false
     }
 
-    public func launchApp(name: String) async -> LaunchAppOutcome {
+    public func launchApp(
+        name: String,
+        virtualDisplayID: CGDirectDisplayID = 0,
+        isVirtual: Bool = false
+    ) async -> LaunchAppOutcome {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let query = trimmed.lowercased().hasSuffix(".app")
             ? String(trimmed.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -641,9 +645,20 @@ public final class WindowManager: @unchecked Sendable {
             let bundle = Bundle(url: matched.url)
             let bundleID = bundle?.bundleIdentifier ?? ""
             let alreadyRunning = !bundleID.isEmpty && !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
-            if alreadyRunning && Self.supportsChromiumNewWindowFlag(bundleID: bundleID),
-               let execURL = bundle?.executableURL {
-                try Self.spawnNewWindowProcess(executableURL: execURL, arguments: ["--new-window"])
+            let chromiumArgs = Self.chromiumLaunchArguments(
+                virtualDisplayID: virtualDisplayID,
+                isVirtual: isVirtual
+            )
+            if Self.supportsChromiumNewWindowFlag(bundleID: bundleID) {
+                if alreadyRunning, let execURL = bundle?.executableURL {
+                    try Self.spawnNewWindowProcess(executableURL: execURL, arguments: chromiumArgs)
+                } else {
+                    try await Self.openAppBundle(
+                        at: matched.url,
+                        activates: alreadyRunning,
+                        arguments: chromiumArgs
+                    )
+                }
             } else {
                 try await Self.openAppBundle(at: matched.url, activates: alreadyRunning)
             }
@@ -667,6 +682,31 @@ public final class WindowManager: @unchecked Sendable {
         chromiumBundleIDs.contains(bundleID)
     }
 
+    private static func chromiumLaunchArguments(
+        virtualDisplayID: CGDirectDisplayID,
+        isVirtual: Bool
+    ) -> [String] {
+        var args = ["--new-window"]
+        guard isVirtual, virtualDisplayID != 0 else {
+            return args
+        }
+        let bounds = CGDisplayBounds(virtualDisplayID)
+        guard !bounds.isEmpty else {
+            return args
+        }
+        let padX = 24
+        let menuH = 28
+        let maxW = max(640, Int(bounds.width) - padX * 2)
+        let maxH = max(480, Int(bounds.height) - menuH - 24)
+        let winW = min(1440, maxW)
+        let winH = min(960, maxH)
+        let posX = Int(bounds.origin.x) + max(0, (Int(bounds.width) - winW) / 2)
+        let posY = Int(bounds.origin.y) + menuH + max(0, (Int(bounds.height) - menuH - winH) / 2)
+        args.append("--window-position=\(posX),\(posY)")
+        args.append("--window-size=\(winW),\(winH)")
+        return args
+    }
+
     private static func spawnNewWindowProcess(executableURL: URL, arguments: [String]) throws {
         let proc = Process()
         proc.executableURL = executableURL
@@ -677,10 +717,17 @@ public final class WindowManager: @unchecked Sendable {
     }
 
     @MainActor
-    private static func openAppBundle(at url: URL, activates: Bool = false) async throws {
+    private static func openAppBundle(
+        at url: URL,
+        activates: Bool = false,
+        arguments: [String] = []
+    ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = activates
+            if !arguments.isEmpty {
+                config.arguments = arguments
+            }
             NSWorkspace.shared.openApplication(at: url, configuration: config) { _, error in
                 if let error {
                     continuation.resume(throwing: error)

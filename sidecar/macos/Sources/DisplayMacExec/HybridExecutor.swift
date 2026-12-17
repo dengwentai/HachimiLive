@@ -123,6 +123,30 @@ public final class HybridExecutor: @unchecked Sendable {
         lock.withLock { self.lastObservedFrame = frame }
     }
 
+    public func withVirtualDisplayCursor<T>(
+        displayID: CGDirectDisplayID,
+        isVirtual: Bool,
+        _ body: () async throws -> T
+    ) async rethrows -> T {
+        guard isVirtual, displayID != 0 else {
+            return try await body()
+        }
+        let vBounds = CGDisplayBounds(displayID)
+        guard !vBounds.isEmpty else {
+            return try await body()
+        }
+        let saved = CGEvent(source: nil)?.location
+        beginSyntheticInjection()
+        warpCursorTo(CGPoint(x: vBounds.midX, y: vBounds.midY))
+        defer {
+            if let saved {
+                warpCursorTo(sanitizePhysicalCursor(saved))
+            }
+            endSyntheticInjection()
+        }
+        return try await body()
+    }
+
     public func installEventTapOnMainRunLoop() {
         let alreadyInstalled = lock.withLock { eventTap != nil }
         guard !alreadyInstalled else { return }
@@ -1333,8 +1357,21 @@ public final class HybridExecutor: @unchecked Sendable {
             let savedFrontPID: pid_t? = await MainActor.run {
                 NSWorkspace.shared.frontmostApplication?.processIdentifier
             }
-            if await activateAppAt(point: pt) > 0 {
-                try? await Task.sleep(for: .milliseconds(25))
+            let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
+            let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
+            let isRightClick = (button == .right)
+
+            if onPopupMenu && button == .left && clickCount == 1 {
+                if performAXMenuItemPress(at: pt) {
+                    return true
+                }
+            }
+
+            if !hittingMenu {
+                let settleMs = await activateAppAt(point: pt, fallbackToFinderOnDesktop: isRightClick)
+                if settleMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(min(settleMs, 40)))
+                }
             }
             beginSyntheticInjection()
             defer { endSyntheticInjection() }
@@ -1342,7 +1379,7 @@ public final class HybridExecutor: @unchecked Sendable {
             if let move = makeTaggedMouseEvent(type: .mouseMoved, point: pt, button: .left) {
                 move.post(tap: .cghidEventTap)
             }
-            usleep(4_000)
+            usleep(onPopupMenu ? 20_000 : 10_000)
             for clickIdx in 1...clickCount {
                 if let down = makeTaggedMouseEvent(
                     type: downType,
@@ -1353,7 +1390,7 @@ public final class HybridExecutor: @unchecked Sendable {
                 ) {
                     down.post(tap: .cghidEventTap)
                 }
-                usleep(10_000)
+                usleep(onPopupMenu ? 32_000 : 28_000)
                 if let up = makeTaggedMouseEvent(
                     type: upType,
                     point: pt,
@@ -1367,7 +1404,12 @@ public final class HybridExecutor: @unchecked Sendable {
                     usleep(12_000)
                 }
             }
-            await restoreForegroundState(cursor: savedCursor, frontPID: savedFrontPID, drainUsec: 20_000)
+            let keepForeground = isRightClick || hittingMenu
+            await restoreForegroundState(
+                cursor: savedCursor,
+                frontPID: keepForeground ? nil : savedFrontPID,
+                drainUsec: onPopupMenu ? 35_000 : 20_000
+            )
             return true
 
         case "drag":
@@ -1611,6 +1653,18 @@ public final class HybridExecutor: @unchecked Sendable {
         return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
     }
 
+    private func performAXMenuItemPress(at pt: CGPoint) -> Bool {
+        let systemWide = AXUIElementCreateSystemWide()
+        var found: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(pt.x), Float(pt.y), &found) == .success,
+              let el = found,
+              let role = axStringAttribute(el, kAXRoleAttribute),
+              role == "AXMenuItem" else {
+            return false
+        }
+        return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+    }
+
     private func ensureAppFrontmost(pid: pid_t, preferAX: Bool = true) async -> Bool {
         let alreadyFront = await MainActor.run {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
@@ -1683,8 +1737,23 @@ public final class HybridExecutor: @unchecked Sendable {
         }
     }
 
-    private func activateAppAt(point: CGPoint) async -> Int {
-        guard let hit = windowManager.windowInfoAt(displayPoint: point) else { return 0 }
+    private func activateAppAt(point: CGPoint, fallbackToFinderOnDesktop: Bool = false) async -> Int {
+        guard let hit = windowManager.windowInfoAt(displayPoint: point) else {
+            guard fallbackToFinderOnDesktop,
+                  let finderPID = await MainActor.run(body: {
+                      NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.processIdentifier
+                  }) else {
+                return 0
+            }
+            let wasFront = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == finderPID
+            }
+            if !wasFront {
+                _ = await ensureAppFrontmost(pid: finderPID, preferAX: true)
+                return 35
+            }
+            return 0
+        }
         let targetPID = hit.pid
         let wasFront = await MainActor.run {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
@@ -1730,7 +1799,12 @@ public final class HybridExecutor: @unchecked Sendable {
             guard let x = action.x, let y = action.y else { return nil }
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
-            if !onPopupMenu && !hasSubsequentKeyboard {
+            if onPopupMenu && !hasSubsequentKeyboard {
+                if performAXMenuItemPress(at: pt) {
+                    emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
+                    return SingleActionOutcome(layer: .ax)
+                }
+            } else if !onPopupMenu && !hasSubsequentKeyboard {
                 if performAXClick(at: pt) {
                     emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
                     return SingleActionOutcome(layer: .ax)

@@ -389,7 +389,18 @@ private final class SidecarServer: @unchecked Sendable {
                 }
                 let params = try raw.decode(LaunchAppParams.self)
                 startupGuardLock.withLock { userPlacedOnVirtual = true }
-                let outcome = await windowManager.launchApp(name: params.app)
+                let vDisplayID = displayManager.activeDisplayID
+                let isVirtual = displayManager.isVirtualActive
+                let outcome = await executor.withVirtualDisplayCursor(
+                    displayID: vDisplayID,
+                    isVirtual: isVirtual
+                ) { [windowManager] in
+                    await windowManager.launchApp(
+                        name: params.app,
+                        virtualDisplayID: vDisplayID,
+                        isVirtual: isVirtual
+                    )
+                }
                 switch outcome {
                 case .success(let launched):
                     sendResponse(

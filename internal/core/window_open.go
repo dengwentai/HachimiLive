@@ -478,7 +478,7 @@ func (o *Orchestrator) executeOpenApp(ctx context.Context, target string) (Frame
 		if !time.Now().Before(deadline) {
 			break
 		}
-		waitDur := 100 * time.Millisecond
+		waitDur := 30 * time.Millisecond
 		if rem := time.Until(deadline); rem < waitDur {
 			waitDur = rem
 		}
