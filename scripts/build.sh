@@ -110,7 +110,21 @@ PLIST
     fi
 
     if command -v codesign >/dev/null 2>&1; then
-        codesign --force --deep --sign - "$APP_DIR"
+        SIGN_ID="${HACHIMI_CODESIGN_IDENTITY:-}"
+        if [[ -z "$SIGN_ID" ]] && command -v security >/dev/null 2>&1; then
+            SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(HachimiLive Dev\|Apple Development[^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
+        if [[ -n "$SIGN_ID" ]]; then
+            if [[ -f "$APP_DIR/Contents/Resources/hachimi-display-mac" ]]; then
+                codesign --force --sign "$SIGN_ID" --identifier "com.hachimi.live.sidecar" "$APP_DIR/Contents/Resources/hachimi-display-mac"
+            fi
+            codesign --force --sign "$SIGN_ID" "$APP_DIR"
+        else
+            if [[ -f "$APP_DIR/Contents/Resources/hachimi-display-mac" ]]; then
+                codesign --force --sign - --identifier "com.hachimi.live.sidecar" -r='designated => identifier "com.hachimi.live.sidecar"' "$APP_DIR/Contents/Resources/hachimi-display-mac"
+            fi
+            codesign --force --sign - -r='designated => identifier "com.hachimi.live"' "$APP_DIR"
+        fi
     fi
 fi
 
