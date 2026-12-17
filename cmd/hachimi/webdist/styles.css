@@ -452,30 +452,8 @@ button:disabled {
   color: var(--dot-busy);
 }
 
-.active-tag--takeover {
-  color: var(--dot-takeover);
-}
-
 .active-tag--err {
   color: #fca5a5;
-}
-
-.active-resume-btn {
-  height: 22px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(96, 165, 250, 0.42);
-  background: rgba(96, 165, 250, 0.18);
-  color: #eff6ff;
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background 120ms ease;
-}
-
-.active-resume-btn:hover:not(:disabled) {
-  background: rgba(96, 165, 250, 0.30);
 }
 
 .active-text {

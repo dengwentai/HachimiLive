@@ -579,11 +579,9 @@ func (s *HachimiService) InjectInput(ev driver.HumanInputEvent) error {
 	if drv == nil {
 		return errors.New("display driver not initialized")
 	}
-	if !human && orch != nil {
-		st := orch.State()
-		if st != core.StateHumanActive && (st == core.StateActing || st == core.StateThinking || st == core.StateAwaitingApproval || orch.HasActiveTask()) {
-			return nil
-		}
+	isHuman := human || (orch != nil && orch.State() == core.StateHumanActive)
+	if !isHuman {
+		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

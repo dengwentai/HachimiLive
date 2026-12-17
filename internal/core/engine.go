@@ -640,53 +640,21 @@ func (o *Orchestrator) ResumeFromHuman() {
 		return
 	}
 	o.frameEpoch++
+	o.hasActiveTask = false
+	o.guard.Reset()
 	o.hasAXHash = false
 	o.axCache.Invalidate()
 	o.deadClicks.Reset()
 	o.wrongClick.Clear()
-	sess := o.session
-	sessGen := o.sessionGen
-	hasTask := o.hasActiveTask
-	switch {
-	case sess != nil && hasTask:
-		o.state = StateThinking
-		o.thinkStart = time.Now()
-	case sess != nil:
+	if o.session != nil {
 		o.state = StateWatching
-	default:
+	} else {
 		o.state = StateIdle
 	}
 	ev := o.snapshotEventLocked("state")
 	o.mu.Unlock()
 
 	o.deliverEvent(ev)
-
-	if sess == nil {
-		return
-	}
-
-	ctx := context.Background()
-	frame, _ := o.captureFrame(ctx, "latest", nil)
-	jpeg := latestFrameBytes(frame)
-	if len(jpeg) > 0 {
-		o.videoSendMu.Lock()
-		o.mu.Lock()
-		valid := !o.closed && o.sessionGen == sessGen
-		if valid {
-			o.recordSentFrameLocked(jpeg)
-		}
-		o.mu.Unlock()
-		if valid {
-			_ = sess.SendRealtimeVideo(ctx, jpeg)
-		}
-		o.videoSendMu.Unlock()
-	}
-
-	if hasTask {
-		axText := o.captureNormalizedAX(ctx)
-		msg := formatSteerPayload("Human completed manual intervention. Inspect the updated display and continue the task.", axText)
-		_ = sess.SendRealtimeText(ctx, msg)
-	}
 }
 
 func (o *Orchestrator) RecordHumanInput() {

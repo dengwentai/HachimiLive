@@ -385,8 +385,35 @@ func TestHachimiServiceRPCStatusModeVoiceAndDirectInput(t *testing.T) {
 	drv.mu.Lock()
 	idleInputs := len(drv.inputs)
 	drv.mu.Unlock()
-	if idleInputs != 1 {
-		t.Fatalf("expected 1 direct input pass-through while idle, got %d", idleInputs)
+	if idleInputs != 0 {
+		t.Fatalf("expected direct input blocked while idle without human control, got %d", idleInputs)
+	}
+
+	idleHumanSnap, err := svc.ToggleHumanControl()
+	if err != nil || !idleHumanSnap.HumanControl || idleHumanSnap.State != string(core.StateHumanActive) {
+		t.Fatalf("ToggleHumanControl enter while idle unexpected: snap=%+v err=%v", idleHumanSnap, err)
+	}
+	if err := svc.InjectInput(driver.HumanInputEvent{Kind: "click", X: 300, Y: 200, Button: "left", ClickCount: 1}); err != nil {
+		t.Fatalf("InjectInput while idle with human control error: %v", err)
+	}
+	drv.mu.Lock()
+	idleHumanInputs := len(drv.inputs)
+	drv.mu.Unlock()
+	if idleHumanInputs != 1 {
+		t.Fatalf("expected 1 direct input while idle with human control, got %d", idleHumanInputs)
+	}
+	idleExitSnap, err := svc.ToggleHumanControl()
+	if err != nil || idleExitSnap.HumanControl || idleExitSnap.State != string(core.StateIdle) {
+		t.Fatalf("ToggleHumanControl exit while idle unexpected: snap=%+v err=%v", idleExitSnap, err)
+	}
+	if err := svc.InjectInput(driver.HumanInputEvent{Kind: "click", X: 310, Y: 210, Button: "left", ClickCount: 1}); err != nil {
+		t.Fatalf("InjectInput after exiting idle human control error: %v", err)
+	}
+	drv.mu.Lock()
+	afterIdleExitInputs := len(drv.inputs)
+	drv.mu.Unlock()
+	if afterIdleExitInputs != 1 {
+		t.Fatalf("expected direct input suppressed after exiting human control, got %d", afterIdleExitInputs)
 	}
 
 	if err := svc.StartVoiceStream(); err != nil {
@@ -477,8 +504,8 @@ func TestHachimiServiceRPCStatusModeVoiceAndDirectInput(t *testing.T) {
 		t.Fatalf("expected direct input enabled during human takeover, got %d inputs", duringTakeoverInputs)
 	}
 	resumedSnap, err := svc.ToggleHumanControl()
-	if err != nil || resumedSnap.HumanControl || !resumedSnap.HasActiveTask {
-		t.Fatalf("ToggleHumanControl resume unexpected: snap=%+v err=%v", resumedSnap, err)
+	if err != nil || resumedSnap.HumanControl || resumedSnap.HasActiveTask {
+		t.Fatalf("ToggleHumanControl exit unexpected: snap=%+v err=%v", resumedSnap, err)
 	}
 
 	if err := svc.ApproveHighRisk(); err != nil {

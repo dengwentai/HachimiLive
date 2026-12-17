@@ -1135,13 +1135,33 @@ func TestLifecycleAskUserHumanTakeoverOpenLaunchAndSilentAudioMetrics(t *testing
 		t.Fatalf("State() after ask_user = %s, want paused", orch.State())
 	}
 
+	sess.mu.Lock()
+	textsBeforeHuman := len(sess.texts)
+	videosBeforeHuman := len(sess.videos)
+	sess.mu.Unlock()
+
 	orch.TakeHumanControl()
 	if orch.State() != StateHumanActive {
 		t.Fatalf("State() after TakeHumanControl = %s, want human_active", orch.State())
 	}
 	orch.ResumeFromHuman()
-	if orch.State() != StateThinking {
-		t.Fatalf("State() after ResumeFromHuman with active task = %s, want thinking", orch.State())
+	if orch.State() != StateWatching {
+		t.Fatalf("State() after ResumeFromHuman = %s, want watching", orch.State())
+	}
+	if orch.HasActiveTask() {
+		t.Fatalf("HasActiveTask() after ResumeFromHuman = true, want false")
+	}
+	sess.mu.Lock()
+	textsAfterHuman := len(sess.texts)
+	videosAfterHuman := len(sess.videos)
+	sess.mu.Unlock()
+	if textsAfterHuman != textsBeforeHuman || videosAfterHuman != videosBeforeHuman {
+		t.Fatalf("human control must not send realtime text/video to live session: texts %d->%d videos %d->%d",
+			textsBeforeHuman, textsAfterHuman, videosBeforeHuman, videosAfterHuman)
+	}
+
+	if _, err := orch.SubmitOrSteer("Continue saving the file"); err != nil {
+		t.Fatalf("SubmitOrSteer after ResumeFromHuman: %v", err)
 	}
 
 	orch.HandleHumanInterrupt("mouse_down")

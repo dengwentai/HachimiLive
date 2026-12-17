@@ -325,7 +325,6 @@ const el = {
   activeText: document.getElementById("active-text") as HTMLElement,
   activeMeta: document.getElementById("active-meta") as HTMLElement,
   activeChevron: document.getElementById("active-chevron") as HTMLElement,
-  activeResumeBtn: document.getElementById("active-resume-btn") as HTMLButtonElement,
   activeDismissBtn: document.getElementById("active-dismiss-btn") as HTMLButtonElement,
   activeDetails: document.getElementById("active-details") as HTMLElement,
   inputModeBtn: document.getElementById("input-mode-btn") as HTMLButtonElement,
@@ -504,11 +503,7 @@ function isRiskState(state: string): boolean {
 }
 
 function canInjectDirectInput(): boolean {
-  if (!driverReady || highRisk.active) return false;
-  if (humanControl) return true;
-  if (hasActiveTask) return false;
-  const s = controlState.toLowerCase();
-  return s !== "acting" && s !== "thinking" && s !== "executing" && !isRiskState(s);
+  return driverReady && !highRisk.active && humanControl;
 }
 
 function isMacPlatform(): boolean {
@@ -589,37 +584,15 @@ function renderCommandBar(): void {
   el.takeoverBtn.classList.toggle("icon-circle-btn--takeover", humanControl);
   el.takeoverBtn.setAttribute("aria-pressed", String(humanControl));
   el.takeoverBtn.title = humanControl
-    ? hasActiveTask
-      ? `Resume AI control (${keys.takeover})`
-      : `Release control (${keys.takeover})`
-    : `Take control (${keys.takeover})`;
+    ? `Exit control (${keys.takeover})`
+    : `Control (${keys.takeover})`;
 
   el.stopBtn.hidden = !hasActiveTask;
   renderTakeoverSurface();
 }
 
 function renderActiveCard(): void {
-  if (humanControl) {
-    el.activeCard.hidden = false;
-    el.activeHead.classList.remove("active-head--expandable");
-    el.activeTag.className = "active-tag active-tag--takeover";
-    el.activeTag.textContent = "MANUAL";
-    el.activeText.textContent = hasActiveTask
-      ? "You have control. Click, drag, or type on screen."
-      : "Direct control active. Click, drag, or type on screen.";
-    el.activeMeta.hidden = true;
-    el.activeChevron.hidden = true;
-    el.activeResumeBtn.hidden = false;
-    el.activeResumeBtn.textContent = hasActiveTask ? "Resume AI" : "Done";
-    el.activeDismissBtn.hidden = true;
-    el.activeDetails.hidden = true;
-    el.activeDetails.innerHTML = "";
-    return;
-  }
-
-  el.activeResumeBtn.hidden = true;
-
-  if (!activeItem) {
+  if (humanControl || !activeItem) {
     el.activeCard.hidden = true;
     el.activeDetails.hidden = true;
     el.activeDetails.innerHTML = "";
@@ -2511,7 +2484,6 @@ function setupViewportInput(): void {
 
 async function toggleHumanTakeover(): Promise<void> {
   el.takeoverBtn.disabled = true;
-  el.activeResumeBtn.disabled = true;
   try {
     if (!humanControl) {
       flushAudioPlayback();
@@ -2526,7 +2498,6 @@ async function toggleHumanTakeover(): Promise<void> {
     showError(`Takeover failed: ${formatError(err)}`);
   } finally {
     el.takeoverBtn.disabled = false;
-    el.activeResumeBtn.disabled = false;
   }
 }
 
@@ -2541,13 +2512,6 @@ function setupControls(): void {
 
   el.takeoverBtn.addEventListener("click", () => {
     void toggleHumanTakeover();
-  });
-
-  el.activeResumeBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (humanControl) {
-      void toggleHumanTakeover();
-    }
   });
 
   el.aiSpeechBtn.addEventListener("click", () => {
