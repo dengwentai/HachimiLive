@@ -48,6 +48,32 @@ func TestDecideCheckedClickHitSnapWrongAndUnlabelled(t *testing.T) {
 	}
 }
 
+func TestDecideCheckedClickMacOSAXRoles(t *testing.T) {
+	snap := AXSnapshot{}
+
+	for _, role := range []string{"AXButton", "AXTextField", "AXMenuItem", "AXLink"} {
+		res := DecideCheckedClick(500, 500, "Submit", ElementInfo{
+			Found: true,
+			Role:  role,
+			Title: "Cancel",
+		}, snap, 1920)
+		if res.Outcome != ClickCheckWrong || res.UnderLabel != "Cancel" || res.UnderRole != role {
+			t.Fatalf("role %q: expected ClickCheckWrong over Cancel, got %+v", role, res)
+		}
+	}
+
+	for _, role := range []string{"AXGroup", "AXStaticText"} {
+		res := DecideCheckedClick(500, 500, "Submit", ElementInfo{
+			Found: true,
+			Role:  role,
+			Title: "Canvas Container",
+		}, snap, 1920)
+		if res.Outcome != ClickCheckUnknown {
+			t.Fatalf("role %q: expected ClickCheckUnknown for non-actionable role, got %+v", role, res)
+		}
+	}
+}
+
 func TestDeadClickTrackerTwoStrikesAndReset(t *testing.T) {
 	var tr deadClickTracker
 	if tr.ShouldRefuse(1085, 527) {

@@ -1,5 +1,10 @@
 package live
 
+import (
+	"fmt"
+	"runtime"
+)
+
 const (
 	ToolBehaviorBlocking    = "BLOCKING"
 	ToolBehaviorNonBlocking = "NON_BLOCKING"
@@ -55,6 +60,13 @@ func targetSchema() *Schema {
 	}
 }
 
+func osShortcutExamples(goos string) string {
+	if goos == "darwin" {
+		return "Cmd+a, Cmd+c, Cmd+v, Cmd+Tab"
+	}
+	return "Ctrl+a, Ctrl+c, Ctrl+v, Alt+Tab"
+}
+
 func CUATools(behavior string) []Tool {
 	return []Tool{
 		{
@@ -67,6 +79,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 	if behavior == "" {
 		behavior = ToolBehaviorBlocking
 	}
+	shortcuts := osShortcutExamples(runtime.GOOS)
 	return []FunctionDeclaration{
 		{
 			Name:        "batch",
@@ -97,7 +110,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 								"text":                {Type: "STRING", Description: "Literal text to type for type_text."},
 								"select_all":          {Type: "BOOLEAN", Description: "Clear/replace existing field text before typing."},
 								"press_enter":         {Type: "BOOLEAN", Description: "Press Return after typing."},
-								"key":                 {Type: "STRING", Description: "Key or shortcut combo for press_key (Return, Escape, Tab, Ctrl+a, Up, Down, Left, Right, etc.)."},
+								"key":                 {Type: "STRING", Description: fmt.Sprintf("Key or shortcut combo for press_key (Return, Escape, Tab, %s, Up, Down, Left, Right, etc.).", shortcuts)},
 								"confirm_destructive": {Type: "BOOLEAN", Description: "Set true ONLY when user explicitly requested a destructive/irreversible action."},
 							},
 							PropertyOrdering: []string{"kind", "x", "y", "target", "x2", "y2", "dy", "dx", "text", "select_all", "press_enter", "key", "confirm_destructive"},
@@ -244,7 +257,7 @@ func CUAToolDeclarations(behavior string) []FunctionDeclaration {
 		},
 		{
 			Name:        "press_key",
-			Description: "Press a single key or modifier combo (Return, Escape, Tab, Backspace, Space, Ctrl+a, Ctrl+c, Ctrl+v, Alt+Tab, Up, Down, Left, Right, etc.).",
+			Description: fmt.Sprintf("Press a single key or modifier combo (Return, Escape, Tab, Backspace, Space, %s, Up, Down, Left, Right, etc.).", shortcuts),
 			Behavior:    behavior,
 			Parameters: &Schema{
 				Type: "OBJECT",

@@ -157,10 +157,14 @@ func semanticLabelScore(label string, targetWords []string) int {
 }
 
 func isActionableElementRole(role string) bool {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "button", "splitbutton", "link", "hyperlink", "input", "edit", "textarea",
-		"combobox", "checkbox", "radio", "radiobutton", "tab", "tabitem",
-		"menuitem", "switch", "slider", "spinner", "listitem", "treeitem":
+	r := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(role)), "ax")
+	switch r {
+	case "button", "splitbutton", "menubutton", "popupbutton",
+		"link", "hyperlink",
+		"input", "edit", "textfield", "searchfield", "textarea",
+		"combobox", "checkbox", "radio", "radiobutton",
+		"tab", "tabitem", "menuitem", "switch", "slider", "spinner",
+		"listitem", "treeitem", "disclosuretriangle", "row":
 		return true
 	default:
 		return false

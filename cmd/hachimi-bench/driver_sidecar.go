@@ -214,17 +214,8 @@ func (h *sidecarBenchHarness) ensureBrowserApp(ctx context.Context, slice string
 	}
 	h.tmpDir = tmpDir
 	appURL := h.baseURL + page
-	cmd := exec.Command(
-		chromeBin,
-		"--app="+appURL,
-		"--kiosk",
-		fmt.Sprintf("--window-size=%d,%d", h.width, h.height),
-		"--force-device-scale-factor=1",
-		"--force-renderer-accessibility",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--user-data-dir="+tmpDir,
-	)
+	args := sidecarBrowserLaunchArgs(runtime.GOOS, appURL, h.width, h.height, tmpDir)
+	cmd := exec.Command(chromeBin, args...)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("launch browser for sidecar bench: %w", err)
 	}
@@ -409,10 +400,83 @@ func (d *sidecarTaskDriver) LaunchApp(ctx context.Context, appName string) (stri
 	return d.harness.sidecar.LaunchApp(ctx, appName)
 }
 
+func sidecarBrowserLaunchArgs(goos, appURL string, width, height int, tmpDir string) []string {
+	args := []string{
+		"--app=" + appURL,
+	}
+	if goos != "darwin" {
+		args = append(args, "--kiosk")
+	}
+	args = append(args,
+		fmt.Sprintf("--window-size=%d,%d", width, height),
+		"--force-device-scale-factor=1",
+		"--force-renderer-accessibility",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--user-data-dir="+tmpDir,
+	)
+	return args
+}
+
+func resolveMacOSBundleExecutable(appPath string, fallbackNames []string) string {
+	appPath = strings.TrimSpace(appPath)
+	if appPath == "" || !strings.HasSuffix(appPath, ".app") {
+		return ""
+	}
+	var names []string
+	plistPath := filepath.Join(appPath, "Contents", "Info.plist")
+	if out, err := exec.Command("plutil", "-extract", "CFBundleExecutable", "raw", "-o", "-", plistPath).Output(); err == nil {
+		if execName := strings.TrimSpace(string(out)); execName != "" {
+			names = append(names, execName)
+		}
+	}
+	names = append(names, fallbackNames...)
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		cand := filepath.Join(appPath, "Contents", "MacOS", name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+func resolveMacOSBrowserBinary() string {
+	type bundleCandidate struct {
+		bundleID      string
+		fallbackNames []string
+	}
+	candidates := []bundleCandidate{
+		{bundleID: "com.google.Chrome", fallbackNames: []string{"Google Chrome"}},
+		{bundleID: "com.brave.Browser", fallbackNames: []string{"Brave Browser"}},
+		{bundleID: "com.microsoft.edgemac", fallbackNames: []string{"Microsoft Edge"}},
+		{bundleID: "org.chromium.Chromium", fallbackNames: []string{"Chromium"}},
+	}
+	for _, c := range candidates {
+		out, err := exec.Command("mdfind", fmt.Sprintf("kMDItemCFBundleIdentifier == '%s'", c.bundleID)).Output()
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			if bin := resolveMacOSBundleExecutable(line, c.fallbackNames); bin != "" {
+				return bin
+			}
+		}
+	}
+	return ""
+}
+
 func resolveBrowserBinaryForSidecar() (string, error) {
 	if envBin := strings.TrimSpace(os.Getenv("HACHIMI_CHROME_BIN")); envBin != "" {
 		if _, err := os.Stat(envBin); err == nil {
 			return envBin, nil
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if bin := resolveMacOSBrowserBinary(); bin != "" {
+			return bin, nil
 		}
 	}
 	if runtime.GOOS == "windows" {
