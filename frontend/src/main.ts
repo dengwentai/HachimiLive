@@ -4,6 +4,7 @@ import {
   CURSOR_IDLE_HOLD_MS,
   normalizeCoord as normalizeCursorCoord,
 } from "./cursor";
+import { isMacHost, isMicToggleShortcut, isTakeoverShortcut, shortcutLabels } from "./shortcuts";
 
 interface MyGoRuntime {
   call<T = unknown>(method: string, ...args: unknown[]): Promise<T>;
@@ -510,6 +511,10 @@ function canInjectDirectInput(): boolean {
   return s !== "acting" && s !== "thinking" && s !== "executing" && !isRiskState(s);
 }
 
+function isMacPlatform(): boolean {
+  return isMacHost(hostPlatform, navigator.platform || navigator.userAgent || "");
+}
+
 function renderTakeoverSurface(): void {
   el.viewportFrame.classList.toggle("viewport-frame--takeover", humanControl);
 }
@@ -578,13 +583,16 @@ function renderCommandBar(): void {
   el.aiSpeechBtn.setAttribute("aria-pressed", String(speechOn));
   el.aiSpeechBtn.title = speechOn ? "AI voice reply: On" : "AI voice reply: Off";
 
+  const keys = shortcutLabels(isMacPlatform());
+  el.voiceStrip.title = `Toggle microphone (${keys.mic})`;
+
   el.takeoverBtn.classList.toggle("icon-circle-btn--takeover", humanControl);
   el.takeoverBtn.setAttribute("aria-pressed", String(humanControl));
   el.takeoverBtn.title = humanControl
     ? hasActiveTask
-      ? "Resume AI control (Alt+C)"
-      : "Release control (Alt+C)"
-    : "Take control (Alt+C)";
+      ? `Resume AI control (${keys.takeover})`
+      : `Release control (${keys.takeover})`
+    : `Take control (${keys.takeover})`;
 
   el.stopBtn.hidden = !hasActiveTask;
   renderTakeoverSurface();
@@ -2474,10 +2482,10 @@ function setupViewportInput(): void {
 
   el.viewportFrame.addEventListener("keydown", (e) => {
     if (!canInjectDirectInput() || e.isComposing) return;
-    if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.code === "Space" || e.key === " ")) {
+    if (isMicToggleShortcut(e, isMacPlatform())) {
       return;
     }
-    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyC") {
+    if (isTakeoverShortcut(e)) {
       return;
     }
     if (MODIFIER_ONLY_KEYS.has(e.key)) return;
@@ -2724,21 +2732,14 @@ function setupControls(): void {
   document.addEventListener("keydown", async (e) => {
     if (e.isComposing) return;
 
-    if (
-      e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      !e.shiftKey &&
-      (e.code === "Space" || e.key === " ") &&
-      !e.repeat
-    ) {
+    if (isMicToggleShortcut(e, isMacPlatform()) && !e.repeat) {
       if (document.activeElement === el.textInput) return;
       e.preventDefault();
       void toggleMicStream();
       return;
     }
 
-    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === "KeyC" && !e.repeat) {
+    if (isTakeoverShortcut(e) && !e.repeat) {
       e.preventDefault();
       void toggleHumanTakeover();
       return;

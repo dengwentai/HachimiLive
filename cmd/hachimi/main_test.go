@@ -1,0 +1,117 @@
+package main
+
+import (
+	"bytes"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStartLoopbackAppServerServesRootFrameAndShutsDown(t *testing.T) {
+	hub := NewPreviewHub()
+	defer hub.Close()
+
+	origin, shutdown, err := startLoopbackAppServer(newAppMux(hub))
+	if err != nil {
+		t.Fatalf("startLoopbackAppServer: %v", err)
+	}
+	defer shutdown()
+
+	if !strings.HasPrefix(origin, "http://127.0.0.1:") {
+		t.Fatalf("expected ephemeral 127.0.0.1 origin, got %q", origin)
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+
+	respRoot, err := client.Get(origin + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	bodyRoot, err := io.ReadAll(respRoot.Body)
+	respRoot.Body.Close()
+	if err != nil {
+		t.Fatalf("read GET /: %v", err)
+	}
+	if respRoot.StatusCode != http.StatusOK || !bytes.Contains(bodyRoot, []byte("HachimiLive")) {
+		t.Fatalf("expected 200 index.html containing HachimiLive, got status=%d len=%d", respRoot.StatusCode, len(bodyRoot))
+	}
+
+	respEmpty, err := client.Get(origin + "/frame")
+	if err != nil {
+		t.Fatalf("GET /frame before publish: %v", err)
+	}
+	respEmpty.Body.Close()
+	if respEmpty.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 before frame publish, got %d", respEmpty.StatusCode)
+	}
+
+	wantFrame := []byte{0xff, 0xd8, 0xff, 0xd9}
+	hub.Publish(wantFrame, 7)
+
+	respFrame, err := client.Get(origin + "/frame")
+	if err != nil {
+		t.Fatalf("GET /frame after publish: %v", err)
+	}
+	gotFrame, err := io.ReadAll(respFrame.Body)
+	respFrame.Body.Close()
+	if err != nil {
+		t.Fatalf("read GET /frame: %v", err)
+	}
+	if respFrame.StatusCode != http.StatusOK || !bytes.Equal(gotFrame, wantFrame) || respFrame.Header.Get("X-Frame-Seq") != "7" {
+		t.Fatalf("unexpected /frame response: status=%d seq=%q body=%x", respFrame.StatusCode, respFrame.Header.Get("X-Frame-Seq"), gotFrame)
+	}
+
+	hub.Close()
+	shutdown()
+	shutdown()
+
+	if respAfter, err := client.Get(origin + "/frame"); err == nil {
+		respAfter.Body.Close()
+		t.Fatalf("expected connection error after shutdown, got status %d", respAfter.StatusCode)
+	}
+}
+
+func TestResolveDotEnvPathBundleRelative(t *testing.T) {
+	root := t.TempDir()
+	emptyWorkDir := filepath.Join(root, "empty-cwd")
+	if err := os.MkdirAll(emptyWorkDir, 0o755); err != nil {
+		t.Fatalf("mkdir workdir: %v", err)
+	}
+
+	appMacOS := filepath.Join(root, "bin", "HachimiLive.app", "Contents", "MacOS")
+	appResources := filepath.Join(root, "bin", "HachimiLive.app", "Contents", "Resources")
+	if err := os.MkdirAll(appMacOS, 0o755); err != nil {
+		t.Fatalf("mkdir app MacOS: %v", err)
+	}
+	if err := os.MkdirAll(appResources, 0o755); err != nil {
+		t.Fatalf("mkdir app Resources: %v", err)
+	}
+	exePath := filepath.Join(appMacOS, "hachimi")
+
+	repoEnv := filepath.Join(root, ".env")
+	if err := os.WriteFile(repoEnv, []byte("GEMINI_API_KEY=repo\n"), 0o600); err != nil {
+		t.Fatalf("write repo .env: %v", err)
+	}
+	got := resolveDotEnvPathFrom("", emptyWorkDir, exePath)
+	if filepath.Clean(got) != filepath.Clean(repoEnv) {
+		t.Fatalf("expected repo root .env %q, got %q", repoEnv, got)
+	}
+
+	resEnv := filepath.Join(appResources, ".env")
+	if err := os.WriteFile(resEnv, []byte("GEMINI_API_KEY=bundle\n"), 0o600); err != nil {
+		t.Fatalf("write bundle Resources .env: %v", err)
+	}
+	got = resolveDotEnvPathFrom("", emptyWorkDir, exePath)
+	if filepath.Clean(got) != filepath.Clean(resEnv) {
+		t.Fatalf("expected bundle Resources .env %q to take precedence over repo root, got %q", resEnv, got)
+	}
+
+	got = resolveDotEnvPathFrom("custom.env", emptyWorkDir, exePath)
+	if got != "custom.env" {
+		t.Fatalf("expected explicit env path to win, got %q", got)
+	}
+}

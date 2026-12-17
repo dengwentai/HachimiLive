@@ -13,6 +13,14 @@ echo "==> Running Go tests (CGO_ENABLED=0)..."
     CGO_ENABLED=0 go test ./...
 )
 
+if command -v bun >/dev/null 2>&1 && [[ -f "$ROOT_DIR/frontend/package.json" ]]; then
+    echo "==> Running frontend tests (bun test)..."
+    (
+        cd "$ROOT_DIR/frontend"
+        bun test
+    )
+fi
+
 if [[ "$(uname -s)" == "Darwin" && -f "$ROOT_DIR/sidecar/macos/Package.swift" ]]; then
     echo "==> Running macOS sidecar Swift tests..."
     DEVELOPER_DIR="$(xcode-select -p)"

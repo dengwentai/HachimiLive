@@ -59,4 +59,59 @@ echo "==> Building HachimiLive host binaries (CGO_ENABLED=0)..."
     CGO_ENABLED=0 go build -o "$BIN_DIR/hachimi-bench" ./cmd/hachimi-bench
 )
 
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    APP_DIR="$BIN_DIR/HachimiLive.app"
+    echo "==> Assembling macOS app bundle ($APP_DIR)..."
+    rm -rf "$APP_DIR"
+    mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+    cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>HachimiLive</string>
+    <key>CFBundleExecutable</key>
+    <string>hachimi</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.hachimi.live</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>HachimiLive</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>HachimiLive uses the microphone for live voice instructions.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>HachimiLive requires Screen Recording access to capture and stream the virtual desktop.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>HachimiLive requires Accessibility access to inspect UI controls and send desktop input.</string>
+</dict>
+</plist>
+PLIST
+
+    cp -f "$BIN_DIR/hachimi" "$APP_DIR/Contents/MacOS/hachimi"
+    chmod +x "$APP_DIR/Contents/MacOS/hachimi"
+    if [[ -f "$BIN_DIR/hachimi-display-mac" ]]; then
+        cp -f "$BIN_DIR/hachimi-display-mac" "$APP_DIR/Contents/Resources/hachimi-display-mac"
+        chmod +x "$APP_DIR/Contents/Resources/hachimi-display-mac"
+    fi
+
+    if command -v codesign >/dev/null 2>&1; then
+        codesign --force --deep --sign - "$APP_DIR"
+    fi
+fi
+
 echo "Built artifacts in $BIN_DIR"

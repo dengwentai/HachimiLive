@@ -6,8 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -109,7 +112,10 @@ func main() {
 		}
 	}
 
-	var cleanupOnce sync.Once
+	var (
+		cleanupOnce  sync.Once
+		stopLoopback func()
+	)
 	cleanup := func() {
 		cleanupOnce.Do(func() {
 			if orch != nil {
@@ -122,6 +128,9 @@ func main() {
 				_ = sidecarDrv.Close()
 			}
 			hub.Close()
+			if stopLoopback != nil {
+				stopLoopback()
+			}
 		})
 	}
 	defer cleanup()
@@ -130,8 +139,25 @@ func main() {
 	mygo.App.SetVersion(appVersion)
 	mygo.Bind(svc)
 
-	if err := mygo.Protocol.Handle("hachimi", newAppMux(hub)); err != nil {
-		log.Fatalf("register hachimi protocol: %v", err)
+	windowURL := "hachimi://app/"
+	pageOpts := mygo.PageOptions{
+		Autoplay:             mygo.AutoplayAllow,
+		BackgroundThrottling: mygo.ThrottlingOff,
+	}
+	if runtime.GOOS == "darwin" {
+		origin, stop, err := startLoopbackAppServer(newAppMux(hub))
+		if err != nil {
+			cleanup()
+			log.Fatalf("start loopback app server: %v", err)
+		}
+		stopLoopback = stop
+		windowURL = origin + "/"
+		pageOpts.TrustedOrigins = []string{origin}
+	} else {
+		if err := mygo.Protocol.Handle("hachimi", newAppMux(hub)); err != nil {
+			cleanup()
+			log.Fatalf("register hachimi protocol: %v", err)
+		}
 	}
 
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
@@ -146,7 +172,8 @@ func main() {
 			MinWidth:        880,
 			MinHeight:       520,
 			BackgroundColor: "#0b0c0e",
-			URL:             "hachimi://app/",
+			URL:             windowURL,
+			Page:            pageOpts,
 		})
 	})
 
@@ -199,18 +226,52 @@ func runPreflightCheck() int {
 	return 0
 }
 
+func startLoopbackAppServer(handler http.Handler) (string, func(), error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, err
+	}
+	origin := "http://" + ln.Addr().String()
+	srv := &http.Server{Handler: handler}
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Printf("loopback app server error: %v", serveErr)
+		}
+	}()
+
+	var stopOnce sync.Once
+	shutdown := func() {
+		stopOnce.Do(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(ctx); err != nil {
+				_ = srv.Close()
+			}
+		})
+	}
+	return origin, shutdown, nil
+}
+
 func resolveDotEnvPath() string {
-	if explicit := strings.TrimSpace(os.Getenv("HACHIMI_ENV_FILE")); explicit != "" {
+	exe, _ := os.Executable()
+	return resolveDotEnvPathFrom(os.Getenv("HACHIMI_ENV_FILE"), ".", exe)
+}
+
+func resolveDotEnvPathFrom(explicitEnv, workDir, exePath string) string {
+	if explicit := strings.TrimSpace(explicitEnv); explicit != "" {
 		return explicit
 	}
-	if _, err := os.Stat(".env"); err == nil {
-		return ".env"
+	cwdEnv := filepath.Join(workDir, ".env")
+	if _, err := os.Stat(cwdEnv); err == nil {
+		return cwdEnv
 	}
-	if exe, err := os.Executable(); err == nil {
-		exeDir := filepath.Dir(exe)
+	if strings.TrimSpace(exePath) != "" {
+		exeDir := filepath.Dir(exePath)
 		candidates := []string{
 			filepath.Join(exeDir, "..", ".env"),
 			filepath.Join(exeDir, ".env"),
+			filepath.Join(exeDir, "..", "Resources", ".env"),
+			filepath.Join(exeDir, "..", "..", "..", "..", ".env"),
 		}
 		for _, candidate := range candidates {
 			if _, statErr := os.Stat(candidate); statErr == nil {
