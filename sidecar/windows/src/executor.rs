@@ -5,8 +5,8 @@ use crate::classifier::{
 };
 use crate::display::{DisplayTarget, RectI32, TargetKind};
 use crate::wire::{
-    CaptureAXSnapshotResult, CaptureResult, ChunkAction, ExecuteChunkParams, ExecuteChunkResult,
-    GetElementAtResult, InjectInputParams,
+    AgentCursorEvent, CaptureAXSnapshotResult, CaptureResult, ChunkAction, ExecuteChunkParams,
+    ExecuteChunkResult, GetElementAtResult, InjectInputParams,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -127,6 +127,8 @@ struct CancelState {
     pre_cancelled: VecDeque<u64>,
 }
 
+pub type AgentCursorCallback = Arc<dyn Fn(AgentCursorEvent) + Send + Sync>;
+
 pub struct HybridExecutor {
     frame_stream: Arc<FrameStream>,
     cancel_state: Mutex<CancelState>,
@@ -139,6 +141,7 @@ pub struct HybridExecutor {
     last_observed: Mutex<Option<RingFrame<CapturedFrame>>>,
     pending_restore_fg: Mutex<Option<isize>>,
     pending_stream_baseline: Mutex<Option<RingFrame<CapturedFrame>>>,
+    agent_cursor_cb: Mutex<Option<AgentCursorCallback>>,
 }
 
 impl HybridExecutor {
@@ -174,6 +177,20 @@ impl HybridExecutor {
             last_observed: Mutex::new(None),
             pending_restore_fg: Mutex::new(None),
             pending_stream_baseline: Mutex::new(None),
+            agent_cursor_cb: Mutex::new(None),
+        }
+    }
+
+    pub fn set_agent_cursor_callback(&self, cb: AgentCursorCallback) {
+        if let Ok(mut guard) = self.agent_cursor_cb.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn emit_agent_cursor(&self, ev: AgentCursorEvent) {
+        let cb = self.agent_cursor_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(ev);
         }
     }
 
@@ -541,7 +558,7 @@ impl HybridExecutor {
                 executed_count += 1;
 
                 if !is_last && !self.is_cancelled() {
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(100));
                 }
             }
         }
@@ -728,8 +745,17 @@ impl HybridExecutor {
                 ok_layer(ExecLayer::Ax, false)
             }
             "click" => {
-                let (sx, sy) = target.local_to_screen(act.x.unwrap_or(0.0), act.y.unwrap_or(0.0));
+                let lx = act.x.unwrap_or(0.0);
+                let ly = act.y.unwrap_or(0.0);
+                let (sx, sy) = target.local_to_screen(lx, ly);
                 if !has_subsequent_kb && self.try_uia_click(sx, sy) {
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "click".to_string(),
+                        x: lx,
+                        y: ly,
+                        x2: None,
+                        y2: None,
+                    });
                     return ok_layer(ExecLayer::Ax, false);
                 }
                 let is_popup = is_popup_target_at(sx, sy);
@@ -738,52 +764,96 @@ impl HybridExecutor {
                     if !is_popup {
                         activate_window_at(sx, sy);
                     }
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "click".to_string(),
+                        x: lx,
+                        y: ly,
+                        x2: None,
+                        y2: None,
+                    });
                     send_mouse_click(sx, sy, MouseBtn::Left, 1);
                 });
                 ok_layer(ExecLayer::Cg, is_popup)
             }
             "dbl" | "double_click" => {
-                let (sx, sy) = target.local_to_screen(act.x.unwrap_or(0.0), act.y.unwrap_or(0.0));
+                let lx = act.x.unwrap_or(0.0);
+                let ly = act.y.unwrap_or(0.0);
+                let (sx, sy) = target.local_to_screen(lx, ly);
                 let is_popup = is_popup_target_at(sx, sy);
                 self.wait_for_human_idle(human_idle_ms);
                 with_saved_cursor(|| {
                     if !is_popup {
                         activate_window_at(sx, sy);
                     }
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "click".to_string(),
+                        x: lx,
+                        y: ly,
+                        x2: None,
+                        y2: None,
+                    });
                     send_mouse_click(sx, sy, MouseBtn::Left, 2);
                 });
                 ok_layer(ExecLayer::Cg, is_popup)
             }
             "rclick" | "right_click" => {
-                let (sx, sy) = target.local_to_screen(act.x.unwrap_or(0.0), act.y.unwrap_or(0.0));
+                let lx = act.x.unwrap_or(0.0);
+                let ly = act.y.unwrap_or(0.0);
+                let (sx, sy) = target.local_to_screen(lx, ly);
                 let is_popup = is_popup_target_at(sx, sy);
                 self.wait_for_human_idle(human_idle_ms);
                 with_saved_cursor(|| {
                     if !is_popup {
                         activate_window_at(sx, sy);
                     }
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "click".to_string(),
+                        x: lx,
+                        y: ly,
+                        x2: None,
+                        y2: None,
+                    });
                     send_mouse_click(sx, sy, MouseBtn::Right, 1);
                 });
                 // Right-click opens a context menu; restoring focus to Trice would dismiss it.
                 ok_layer(ExecLayer::Cg, true)
             }
             "hover" => {
-                let (sx, sy) = target.local_to_screen(act.x.unwrap_or(0.0), act.y.unwrap_or(0.0));
+                let lx = act.x.unwrap_or(0.0);
+                let ly = act.y.unwrap_or(0.0);
+                let (sx, sy) = target.local_to_screen(lx, ly);
                 self.wait_for_human_idle(human_idle_ms);
                 let _ = is_last;
                 with_saved_cursor(|| {
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "hover".to_string(),
+                        x: lx,
+                        y: ly,
+                        x2: None,
+                        y2: None,
+                    });
                     send_mouse_move(sx, sy);
                     thread::sleep(Duration::from_millis(24));
                 });
                 ok_layer(ExecLayer::Cg, false)
             }
             "drag" => {
-                let (sx1, sy1) = target.local_to_screen(act.x.unwrap_or(0.0), act.y.unwrap_or(0.0));
-                let (sx2, sy2) =
-                    target.local_to_screen(act.x2.unwrap_or(0.0), act.y2.unwrap_or(0.0));
+                let lx1 = act.x.unwrap_or(0.0);
+                let ly1 = act.y.unwrap_or(0.0);
+                let lx2 = act.x2.unwrap_or(0.0);
+                let ly2 = act.y2.unwrap_or(0.0);
+                let (sx1, sy1) = target.local_to_screen(lx1, ly1);
+                let (sx2, sy2) = target.local_to_screen(lx2, ly2);
                 self.wait_for_human_idle(human_idle_ms);
                 with_saved_cursor(|| {
                     activate_window_at(sx1, sy1);
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "drag".to_string(),
+                        x: lx1,
+                        y: ly1,
+                        x2: Some(lx2),
+                        y2: Some(ly2),
+                    });
                     send_mouse_drag(sx1, sy1, sx2, sy2);
                 });
                 ok_layer(ExecLayer::Cg, false)
@@ -791,8 +861,9 @@ impl HybridExecutor {
             "scroll" => {
                 let def_x = target.logical_width as f64 / 2.0;
                 let def_y = target.logical_height as f64 / 2.0;
-                let (sx, sy) =
-                    target.local_to_screen(act.x.unwrap_or(def_x), act.y.unwrap_or(def_y));
+                let lx = act.x.unwrap_or(def_x);
+                let ly = act.y.unwrap_or(def_y);
+                let (sx, sy) = target.local_to_screen(lx, ly);
                 let dx = act.dx.unwrap_or(0.0).clamp(-10_000.0, 10_000.0);
                 let default_dy = if act.dx.is_some() && dx != 0.0 { 0.0 } else { 120.0 };
                 let dy = act.dy.unwrap_or(default_dy).clamp(-10_000.0, 10_000.0);
@@ -802,6 +873,13 @@ impl HybridExecutor {
                     if !is_popup {
                         activate_window_at(sx, sy);
                     }
+                    self.emit_agent_cursor(AgentCursorEvent {
+                        kind: "scroll".to_string(),
+                        x: lx,
+                        y: ly,
+                        x2: None,
+                        y2: None,
+                    });
                     send_mouse_scroll(sx, sy, dy, dx);
                 });
                 ok_layer(ExecLayer::Cg, is_popup)

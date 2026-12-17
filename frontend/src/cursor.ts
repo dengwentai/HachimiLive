@@ -4,17 +4,18 @@ export const CURSOR_FADE_OUT_MS = 480;
 
 const REF_WIDTH_PX = 1920;
 const DEFAULT_REF_HEIGHT_PX = 1080;
+const SAME_SPOT_REF_PX = 1;
 const TINY_MOVE_REF_PX = 8;
-const TINY_MOVE_DURATION_MS = 90;
-const NORMAL_SPEED_REF_PX_PER_SEC = 900;
-const NORMAL_MIN_DURATION_MS = 220;
-const NORMAL_MAX_DURATION_MS = 900;
-const DRAG_SPEED_REF_PX_PER_SEC = 680;
-const DRAG_MIN_DURATION_MS = 300;
-const DRAG_MAX_DURATION_MS = 1050;
+const TINY_MOVE_DURATION_MS = 35;
+const NORMAL_SPEED_REF_PX_PER_SEC = 5500;
+const NORMAL_MIN_DURATION_MS = 45;
+const NORMAL_MAX_DURATION_MS = 95;
+const DRAG_SPEED_REF_PX_PER_SEC = 4000;
+const DRAG_MIN_DURATION_MS = 100;
+const DRAG_MAX_DURATION_MS = 160;
 const MIN_DRAG_SEGMENT_DIST = 0.004;
 const MAX_MOTION_SEGMENTS = 10;
-const WAYPOINT_HOLD_MS = 120;
+const WAYPOINT_HOLD_MS = 0;
 
 export interface CursorWaypoint {
   nx: number;
@@ -131,6 +132,9 @@ export function computeConstantSpeedDurationMs(
       ? REF_WIDTH_PX * (logicalHeight / logicalWidth)
       : DEFAULT_REF_HEIGHT_PX;
   const distRefPx = Math.hypot((toNx - fromNx) * REF_WIDTH_PX, (toNy - fromNy) * refH);
+  if (!isDragMove && distRefPx < SAME_SPOT_REF_PX) {
+    return 0;
+  }
   if (distRefPx < TINY_MOVE_REF_PX) {
     return TINY_MOVE_DURATION_MS;
   }
@@ -337,6 +341,49 @@ export class AgentCursorController {
     this.state.pulseOnArrive = false;
     this.state.activeSegment = null;
     this.state.risk = false;
+  }
+
+  scheduleLiveAction(ev: CursorScheduleEvent, opts: CursorScheduleOptions): void {
+    this.lastScheduledKey = "";
+    this.lastScheduledWasRisk = false;
+    this.state.risk = false;
+
+    const rawLine = (ev.action_line || "").trim();
+    if (rawLine) {
+      const waypoints = extractWaypointsFromActionLine(
+        rawLine,
+        opts.logicalWidth,
+        opts.logicalHeight,
+        false
+      );
+      if (waypoints.length > 0) {
+        this.replaceBacklogWith(waypoints, opts.now);
+        return;
+      }
+    }
+
+    if (ev.has_cursor && ev.cursor_x !== undefined && ev.cursor_y !== undefined) {
+      const { nx, ny } = normalizeCoord(
+        ev.cursor_x,
+        ev.cursor_y,
+        opts.logicalWidth,
+        opts.logicalHeight
+      );
+      this.replaceBacklogWith(
+        [
+          {
+            nx,
+            ny,
+            pulse: true,
+            risk: false,
+            isDragMove: false,
+            isDragStart: false,
+            holdBeforeMs: 0,
+          },
+        ],
+        opts.now
+      );
+    }
   }
 
   schedule(ev: CursorScheduleEvent, opts: CursorScheduleOptions): void {
@@ -591,6 +638,43 @@ export class AgentCursorController {
     const sx = this.state.nx;
     const sy = this.state.ny;
     const dist = Math.hypot(next.nx - sx, next.ny - sy);
+    const durationMs = computeConstantSpeedDurationMs(
+      sx,
+      sy,
+      next.nx,
+      next.ny,
+      logicalWidth,
+      logicalHeight,
+      next.isDragMove
+    );
+
+    if (durationMs === 0 && next.holdBeforeMs === 0 && !next.isDragMove) {
+      this.state.nx = next.nx;
+      this.state.ny = next.ny;
+      this.state.fromNx = next.nx;
+      this.state.fromNy = next.ny;
+      this.state.toNx = next.nx;
+      this.state.toNy = next.ny;
+      this.state.risk = next.risk;
+      this.state.lastActiveAt = now;
+      this.state.isDragging = false;
+      this.state.inFlight = false;
+      this.state.activeSegment = null;
+      if (next.pulse) {
+        this.state.pressedAt = now;
+        rings.push({
+          nx: next.nx,
+          ny: next.ny,
+          variant: next.risk ? "risk" : "gemini",
+        });
+      } else if (next.isDragStart) {
+        this.state.pressedAt = now;
+      }
+      if (this.queue.length > 0) {
+        this.beginNextFlight(now, logicalWidth, logicalHeight, rings);
+      }
+      return;
+    }
 
     this.state.fromNx = sx;
     this.state.fromNy = sy;
@@ -600,15 +684,7 @@ export class AgentCursorController {
     this.state.pulseOnArrive = next.pulse;
     this.state.isDragging = next.isDragMove;
     this.state.lastActiveAt = now;
-    this.state.flightDurationMs = computeConstantSpeedDurationMs(
-      sx,
-      sy,
-      next.nx,
-      next.ny,
-      logicalWidth,
-      logicalHeight,
-      next.isDragMove
-    );
+    this.state.flightDurationMs = durationMs;
     this.state.flightStartAt = now + next.holdBeforeMs;
     this.state.inFlight = true;
 

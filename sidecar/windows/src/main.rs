@@ -81,6 +81,13 @@ impl SidecarServer {
             }
         }));
 
+        let weak_cursor = Arc::downgrade(&server);
+        server.executor.set_agent_cursor_callback(Arc::new(move |ev| {
+            if let Some(srv) = weak_cursor.upgrade() {
+                srv.emit_event("agent_cursor", &ev, &[]);
+            }
+        }));
+
         server
     }
 

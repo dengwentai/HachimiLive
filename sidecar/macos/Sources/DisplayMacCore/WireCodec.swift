@@ -1059,6 +1059,22 @@ public struct PortalCursorEvent: Codable, Sendable, Equatable {
     }
 }
 
+public struct AgentCursorEvent: Codable, Sendable, Equatable {
+    public let kind: String
+    public let x: Double
+    public let y: Double
+    public let x2: Double?
+    public let y2: Double?
+
+    public init(kind: String, x: Double, y: Double, x2: Double? = nil, y2: Double? = nil) {
+        self.kind = kind
+        self.x = x
+        self.y = y
+        self.x2 = x2
+        self.y2 = y2
+    }
+}
+
 public enum FrameStatus: String, Codable, Sendable, Equatable {
     case `static` = "STATIC"
     case dynamic = "DYNAMIC"

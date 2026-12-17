@@ -94,6 +94,23 @@ func main() {
 		drv.OnPreviewFrame(hub.Publish)
 		drv.OnWatchEvent(orch.HandleWatchEvent)
 		drv.OnHumanInterrupt(orch.HandleHumanInterrupt)
+		drv.OnAgentCursor(func(ev driver.AgentCursorEvent) {
+			actionLine := formatAgentCursorActionLine(ev)
+			if actionLine == "" {
+				return
+			}
+			uiEv := core.OrchestratorEvent{
+				Type:       "agent_cursor",
+				ActionLine: actionLine,
+				CursorX:    int(math.Round(ev.X)),
+				CursorY:    int(math.Round(ev.Y)),
+				HasCursor:  true,
+			}
+			if traceRec != nil {
+				traceRec.RecordEvent(uiEv)
+			}
+			_ = UIEventBus.Broadcast(uiEv)
+		})
 
 		svc.setOrchestrator(orch)
 
@@ -291,6 +308,28 @@ func startLoopbackAppServer(handler http.Handler) (string, func(), error) {
 func resolveDotEnvPath() string {
 	exe, _ := os.Executable()
 	return resolveDotEnvPathFrom(os.Getenv("HACHIMI_ENV_FILE"), ".", exe)
+}
+
+func formatAgentCursorActionLine(ev driver.AgentCursorEvent) string {
+	x := int(math.Round(ev.X))
+	y := int(math.Round(ev.Y))
+	switch strings.ToLower(strings.TrimSpace(ev.Kind)) {
+	case "click":
+		return fmt.Sprintf("click %d %d", x, y)
+	case "hover":
+		return fmt.Sprintf("hover %d %d", x, y)
+	case "scroll":
+		return fmt.Sprintf("scroll %d %d", x, y)
+	case "drag":
+		if ev.X2 == nil || ev.Y2 == nil {
+			return ""
+		}
+		x2 := int(math.Round(*ev.X2))
+		y2 := int(math.Round(*ev.Y2))
+		return fmt.Sprintf("drag %d %d %d %d", x, y, x2, y2)
+	default:
+		return ""
+	}
 }
 
 func resolveDotEnvPathFrom(explicitEnv, workDir, exePath string) string {

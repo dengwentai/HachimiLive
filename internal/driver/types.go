@@ -51,6 +51,14 @@ type PortalCursorEvent struct {
 	InputKind string  `json:"input_kind,omitempty"`
 }
 
+type AgentCursorEvent struct {
+	Kind string   `json:"kind"`
+	X    float64  `json:"x"`
+	Y    float64  `json:"y"`
+	X2   *float64 `json:"x2,omitempty"`
+	Y2   *float64 `json:"y2,omitempty"`
+}
+
 type DisplayDriver interface {
 	core.ActionDriver
 	InitDisplay(ctx context.Context, width, height int) (DisplayInfo, error)
@@ -63,5 +71,6 @@ type DisplayDriver interface {
 	OnWatchEvent(fn func(core.FrameBundle))
 	OnHumanInterrupt(fn func(string))
 	OnPortalCursor(fn func(PortalCursorEvent))
+	OnAgentCursor(fn func(AgentCursorEvent))
 	Close() error
 }

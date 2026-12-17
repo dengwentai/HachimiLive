@@ -482,6 +482,17 @@ pub struct WatchFrameEvent {
     pub diff_ratio: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AgentCursorEvent {
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x2: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y2: Option<f64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +622,34 @@ mod tests {
         let decoded: CaptureAXSnapshotResult =
             serde_json::from_value(v).expect("decode CaptureAXSnapshotResult");
         assert_eq!(decoded, snap);
+    }
+
+    #[test]
+    fn agent_cursor_event_roundtrip_json() {
+        let click = AgentCursorEvent {
+            kind: "click".to_string(),
+            x: 173.0,
+            y: 1026.0,
+            x2: None,
+            y2: None,
+        };
+        let v = serde_json::to_value(&click).expect("serialize click");
+        assert_eq!(v["kind"], "click");
+        assert!(v.get("x2").is_none());
+        assert!(v.get("y2").is_none());
+        let decoded: AgentCursorEvent = serde_json::from_value(v).expect("decode click");
+        assert_eq!(decoded, click);
+
+        let drag = AgentCursorEvent {
+            kind: "drag".to_string(),
+            x: 499.0,
+            y: 1026.0,
+            x2: Some(614.0),
+            y2: Some(1026.0),
+        };
+        let drag_v = serde_json::to_value(&drag).expect("serialize drag");
+        let drag_decoded: AgentCursorEvent = serde_json::from_value(drag_v).expect("decode drag");
+        assert_eq!(drag_decoded, drag);
     }
 
     #[test]

@@ -97,6 +97,7 @@ type SidecarDriver struct {
 	onWatchEvent     func(core.FrameBundle)
 	onHumanInterrupt func(string)
 	onPortalCursor   func(PortalCursorEvent)
+	onAgentCursor    func(AgentCursorEvent)
 
 	nextID                atomic.Uint64
 	axSnapshotUnsupported atomic.Bool
@@ -215,6 +216,12 @@ func (d *SidecarDriver) OnPortalCursor(fn func(PortalCursorEvent)) {
 	d.cbMu.Unlock()
 }
 
+func (d *SidecarDriver) OnAgentCursor(fn func(AgentCursorEvent)) {
+	d.cbMu.Lock()
+	d.onAgentCursor = fn
+	d.cbMu.Unlock()
+}
+
 func (d *SidecarDriver) readLoop() {
 	defer close(d.readDone)
 
@@ -315,6 +322,18 @@ func (d *SidecarDriver) dispatchEvent(header WireHeader, payload []byte) {
 		}
 		d.cbMu.RLock()
 		fn := d.onPortalCursor
+		d.cbMu.RUnlock()
+		if fn != nil {
+			fn(ev)
+		}
+
+	case "agent_cursor":
+		var ev AgentCursorEvent
+		if len(header.Params) > 0 {
+			_ = json.Unmarshal(header.Params, &ev)
+		}
+		d.cbMu.RLock()
+		fn := d.onAgentCursor
 		d.cbMu.RUnlock()
 		if fn != nil {
 			fn(ev)

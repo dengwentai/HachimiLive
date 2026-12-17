@@ -415,6 +415,27 @@ struct FrameClassifierTests {
         #expect(try JSONDecoder().decode(PortalCursorEvent.self, from: withoutKindData) == withoutKind)
     }
 
+    @Test("AgentCursorEvent round-trips through JSON for click and drag")
+    func agentCursorEventJSONRoundTrip() throws {
+        let click = AgentCursorEvent(kind: "click", x: 173, y: 1026)
+        let clickData = try JSONEncoder().encode(click)
+        let clickVal = try JSONDecoder().decode(JSONValue.self, from: clickData)
+        guard case .object(let clickObj) = clickVal else {
+            Issue.record("Expected JSON object for AgentCursorEvent click")
+            return
+        }
+        #expect(clickObj["kind"] == .string("click"))
+        #expect(clickObj["x"] == .int(173))
+        #expect(clickObj["y"] == .int(1026))
+        #expect(clickObj["x2"] == nil)
+        #expect(clickObj["y2"] == nil)
+        #expect(try JSONDecoder().decode(AgentCursorEvent.self, from: clickData) == click)
+
+        let drag = AgentCursorEvent(kind: "drag", x: 499, y: 1026, x2: 614, y2: 1026)
+        let dragData = try JSONEncoder().encode(drag)
+        #expect(try JSONDecoder().decode(AgentCursorEvent.self, from: dragData) == drag)
+    }
+
     @Test("WireCodec rejects negative frame_lengths without crashing")
     func wireCodecRejectsNegativeFrameLengths() throws {
         let header = WireHeader(

@@ -1514,6 +1514,15 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     return;
   }
 
+  if (evType === "agent_cursor") {
+    agentCursor.scheduleLiveAction(ev, {
+      now: performance.now(),
+      logicalWidth,
+      logicalHeight,
+    });
+    return;
+  }
+
   if (ev.state) {
     controlState = ev.state;
     humanControl = controlState.toLowerCase() === "human_active";
@@ -1550,7 +1559,7 @@ function handleOrchestratorEvent(ev: OrchestratorEvent): void {
     startHighRisk(ev);
   }
 
-  if (evType === "executing" || evType === "acting" || evType === "point_at") {
+  if (evType === "point_at") {
     agentCursor.schedule(ev, {
       isRisk: false,
       now: performance.now(),

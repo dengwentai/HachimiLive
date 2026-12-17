@@ -23,6 +23,7 @@ private enum ExecutionLayer: Int {
 public final class HybridExecutor: @unchecked Sendable {
     public typealias HumanInterruptHandler = @Sendable (_ reason: String) -> Void
     public typealias PortalCursorHandler = @Sendable (_ event: PortalCursorEvent) -> Void
+    public typealias AgentCursorHandler = @Sendable (_ event: AgentCursorEvent) -> Void
 
     private enum TapPointerAction {
         case none
@@ -66,6 +67,7 @@ public final class HybridExecutor: @unchecked Sendable {
     private var lastHumanFocusActionMs: Int64 = 0
     private var onHumanInterrupt: HumanInterruptHandler?
     private var onPortalCursor: PortalCursorHandler?
+    private var onAgentCursor: AgentCursorHandler?
     private var savedHumanDragCursor: CGPoint?
     private var savedHumanDragFrontPID: pid_t?
     private var lastObservedFrame: CapturedFrame?
@@ -106,6 +108,15 @@ public final class HybridExecutor: @unchecked Sendable {
 
     public func setPortalCursorHandler(_ handler: PortalCursorHandler?) {
         lock.withLock { self.onPortalCursor = handler }
+    }
+
+    public func setAgentCursorHandler(_ handler: AgentCursorHandler?) {
+        lock.withLock { self.onAgentCursor = handler }
+    }
+
+    private func emitAgentCursor(_ event: AgentCursorEvent) {
+        let handler = lock.withLock { onAgentCursor }
+        handler?(event)
     }
 
     public func recordObservedFrame(_ frame: CapturedFrame) {
@@ -665,7 +676,7 @@ public final class HybridExecutor: @unchecked Sendable {
                 }
                 idx += 1
                 if idx < params.actions.count {
-                    try? await Task.sleep(for: .milliseconds(25))
+                    try? await Task.sleep(for: .milliseconds(100))
                 }
             }
         }
@@ -1662,7 +1673,10 @@ public final class HybridExecutor: @unchecked Sendable {
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
             let onPopupMenu = windowManager.isPopupMenuAt(displayPoint: pt)
             if !onPopupMenu && !hasSubsequentKeyboard {
-                if performAXClick(at: pt) { return SingleActionOutcome(layer: .ax) }
+                if performAXClick(at: pt) {
+                    emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
+                    return SingleActionOutcome(layer: .ax)
+                }
             }
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
             let hittingMenu = onPopupMenu || isMenuOrBarTarget(at: pt)
@@ -1671,6 +1685,7 @@ public final class HybridExecutor: @unchecked Sendable {
                     try? await Task.sleep(for: .milliseconds(30))
                 }
             }
+            emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
             performCGMouseClick(at: pt, rightButton: false, clickCount: 1)
             return SingleActionOutcome(layer: .cg, keepForeground: hittingMenu)
 
@@ -1685,6 +1700,7 @@ public final class HybridExecutor: @unchecked Sendable {
                     try? await Task.sleep(for: .milliseconds(30))
                 }
             }
+            emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
             performCGMouseClick(at: pt, rightButton: false, clickCount: 2)
             return SingleActionOutcome(layer: .cg, keepForeground: hittingMenu)
 
@@ -1699,6 +1715,7 @@ public final class HybridExecutor: @unchecked Sendable {
                     try? await Task.sleep(for: .milliseconds(30))
                 }
             }
+            emitAgentCursor(AgentCursorEvent(kind: "click", x: x, y: y))
             performCGMouseClick(at: pt, rightButton: true, clickCount: 1)
             return SingleActionOutcome(layer: .cg, keepForeground: true)
 
@@ -1706,6 +1723,7 @@ public final class HybridExecutor: @unchecked Sendable {
             guard let x = action.x, let y = action.y else { return nil }
             let pt = resolvePoint(nx: x, ny: y, displayID: displayID)
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
+            emitAgentCursor(AgentCursorEvent(kind: "hover", x: x, y: y))
             performCGHover(at: pt)
             return SingleActionOutcome(layer: .cg)
 
@@ -1717,14 +1735,17 @@ public final class HybridExecutor: @unchecked Sendable {
             if await activateAppAt(point: start) {
                 try? await Task.sleep(for: .milliseconds(30))
             }
+            emitAgentCursor(AgentCursorEvent(kind: "drag", x: x1, y: y1, x2: x2, y2: y2))
             performCGDrag(from: start, to: end)
             return SingleActionOutcome(layer: .cg)
 
         case "scroll":
             let bounds = CGDisplayBounds(displayID)
+            let localX = action.x ?? (bounds.width / 2.0)
+            let localY = action.y ?? (bounds.height / 2.0)
             let pt = resolvePoint(
-                nx: action.x ?? (bounds.width / 2.0),
-                ny: action.y ?? (bounds.height / 2.0),
+                nx: localX,
+                ny: localY,
                 displayID: displayID
             )
             let dxVal = (action.dx?.isFinite == true ? action.dx! : 0.0).rounded()
@@ -1733,6 +1754,7 @@ public final class HybridExecutor: @unchecked Sendable {
             let dy = Int32(max(-10_000.0, min(10_000.0, dyVal)))
             let dx = Int32(max(-10_000.0, min(10_000.0, dxVal)))
             guard await waitForHumanIdle(humanIdleMs: idleLimitMs) else { return nil }
+            emitAgentCursor(AgentCursorEvent(kind: "scroll", x: localX, y: localY))
             performCGScroll(at: pt, dy: -dy, dx: -dx)
             return SingleActionOutcome(layer: .cg)
 

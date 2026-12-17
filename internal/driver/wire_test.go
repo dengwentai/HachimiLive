@@ -687,6 +687,65 @@ func TestSidecarDriverPortalCursorEvent(t *testing.T) {
 	}
 }
 
+func TestSidecarDriverAgentCursorEvent(t *testing.T) {
+	_, driverToSidecarW := io.Pipe()
+	sidecarToDriverR, sidecarToDriverW := io.Pipe()
+
+	drv := newSidecarDriverFromPipes(sidecarToDriverR, driverToSidecarW, func() error {
+		_ = sidecarToDriverW.Close()
+		_ = driverToSidecarW.Close()
+		return nil
+	})
+	defer drv.Close()
+
+	evCh := make(chan AgentCursorEvent, 2)
+	drv.OnAgentCursor(func(ev AgentCursorEvent) {
+		evCh <- ev
+	})
+
+	clickFrame, err := EncodeFrame(WireHeader{
+		Kind:   KindEvent,
+		Method: "agent_cursor",
+		Params: json.RawMessage(`{"kind":"click","x":173,"y":1026}`),
+	}, nil)
+	if err != nil {
+		t.Fatalf("EncodeFrame click agent_cursor: %v", err)
+	}
+	if _, err := sidecarToDriverW.Write(clickFrame); err != nil {
+		t.Fatalf("write click agent_cursor: %v", err)
+	}
+
+	dragFrame, err := EncodeFrame(WireHeader{
+		Kind:   KindEvent,
+		Method: "agent_cursor",
+		Params: json.RawMessage(`{"kind":"drag","x":499,"y":1026,"x2":614,"y2":1026}`),
+	}, nil)
+	if err != nil {
+		t.Fatalf("EncodeFrame drag agent_cursor: %v", err)
+	}
+	if _, err := sidecarToDriverW.Write(dragFrame); err != nil {
+		t.Fatalf("write drag agent_cursor: %v", err)
+	}
+
+	select {
+	case got := <-evCh:
+		if got.Kind != "click" || got.X != 173 || got.Y != 1026 || got.X2 != nil || got.Y2 != nil {
+			t.Fatalf("click agent_cursor = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for click agent_cursor event")
+	}
+
+	select {
+	case got := <-evCh:
+		if got.Kind != "drag" || got.X != 499 || got.Y != 1026 || got.X2 == nil || *got.X2 != 614 || got.Y2 == nil || *got.Y2 != 1026 {
+			t.Fatalf("drag agent_cursor = %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for drag agent_cursor event")
+	}
+}
+
 func TestSidecarDriverHumanInterruptCanCallRPCWithoutDeadlock(t *testing.T) {
 	driverToSidecarR, driverToSidecarW := io.Pipe()
 	sidecarToDriverR, sidecarToDriverW := io.Pipe()

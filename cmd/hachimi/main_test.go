@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"hachimi/internal/driver"
 )
 
 func TestStartLoopbackAppServerServesRootFrameAndShutsDown(t *testing.T) {
@@ -131,5 +133,24 @@ func TestComputeWindowDimensionsMatchesDisplayAspect(t *testing.T) {
 	wDef, hDef, _, _, _ := computeWindowDimensions(0, 0)
 	if wDef != 1440 || hDef != 810 {
 		t.Fatalf("zero display fallback unexpected: w=%d h=%d", wDef, hDef)
+	}
+}
+
+func TestFormatAgentCursorActionLine(t *testing.T) {
+	if got := formatAgentCursorActionLine(driver.AgentCursorEvent{Kind: "click", X: 173.4, Y: 1025.6}); got != "click 173 1026" {
+		t.Fatalf("click = %q", got)
+	}
+	if got := formatAgentCursorActionLine(driver.AgentCursorEvent{Kind: "hover", X: 500, Y: 300}); got != "hover 500 300" {
+		t.Fatalf("hover = %q", got)
+	}
+	if got := formatAgentCursorActionLine(driver.AgentCursorEvent{Kind: "scroll", X: 960, Y: 540}); got != "scroll 960 540" {
+		t.Fatalf("scroll = %q", got)
+	}
+	x2, y2 := 614.0, 1026.0
+	if got := formatAgentCursorActionLine(driver.AgentCursorEvent{Kind: "drag", X: 499, Y: 1026, X2: &x2, Y2: &y2}); got != "drag 499 1026 614 1026" {
+		t.Fatalf("drag = %q", got)
+	}
+	if got := formatAgentCursorActionLine(driver.AgentCursorEvent{Kind: "drag", X: 499, Y: 1026}); got != "" {
+		t.Fatalf("drag without endpoint = %q, want empty", got)
 	}
 }

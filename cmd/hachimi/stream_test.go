@@ -251,6 +251,7 @@ func (d *fakeDisplayDriver) OnPreviewFrame(_ func([]byte, uint64))           {}
 func (d *fakeDisplayDriver) OnWatchEvent(_ func(core.FrameBundle))           {}
 func (d *fakeDisplayDriver) OnHumanInterrupt(_ func(string))                 {}
 func (d *fakeDisplayDriver) OnPortalCursor(_ func(driver.PortalCursorEvent)) {}
+func (d *fakeDisplayDriver) OnAgentCursor(_ func(driver.AgentCursorEvent))   {}
 func (d *fakeDisplayDriver) Close() error                                    { return nil }
 
 func TestPreviewHubFrameLongPollAndTimeout(t *testing.T) {

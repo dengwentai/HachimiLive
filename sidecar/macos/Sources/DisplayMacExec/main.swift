@@ -82,6 +82,13 @@ private final class SidecarServer: @unchecked Sendable {
                 )
             }
         }
+        executor.setAgentCursorHandler { [weak self] event in
+            self?.emitEvent(
+                method: "agent_cursor",
+                payload: event,
+                frames: []
+            )
+        }
     }
 
     func start() {
