@@ -1692,15 +1692,16 @@ func (o *Orchestrator) runDriverChunkTool(
 	}
 
 	changed := frame.Status != FrameNoChange
+	axPressSucceeded := strings.EqualFold(res.LayerUsed, "AX") && err == nil && res.ExecutedCount > 0
 	o.mu.Lock()
-	o.guard.OnStepOutcome(err != nil || !changed)
-	if changed {
+	o.guard.OnStepOutcome(err != nil || (!changed && !axPressSucceeded))
+	if changed || axPressSucceeded {
 		o.axCache.Invalidate()
 	}
 	o.mu.Unlock()
-	o.recordChunkClickOutcome(dec.actions, changed)
+	o.recordChunkClickOutcome(dec.actions, changed || axPressSucceeded)
 
-	includeAX := changed
+	includeAX := changed || axPressSucceeded
 	resp := o.buildResponseMap(ctx, sessGen, fields, frame.Status, includeAX)
 	o.finishToolTurn(ctx, sess, sessGen, epoch, turn, inferLatencyMs, primary, extras, dec, frame, jpegs, resp, StateThinking, nil)
 }
@@ -2030,6 +2031,9 @@ func (o *Orchestrator) finishToolTurn(
 			return
 		}
 		o.state = nextState
+		if sendErr == nil && o.hasActiveTask && nextState == StateThinking {
+			o.guard.ExpectNextAction()
+		}
 
 		cd := o.snapshotEventLocked("chunk_done")
 		cd.Turn = turn

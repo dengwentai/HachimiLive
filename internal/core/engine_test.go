@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -2489,5 +2490,110 @@ func TestDoneSuppressesDuplicatePostDoneVoiceWhenAlreadySpoken(t *testing.T) {
 	}
 	if audioCount != 2 {
 		t.Fatalf("expected exactly 2 audio_out events (duplicate post-done suppressed), got %d", audioCount)
+	}
+}
+
+func TestPostToolEmptyTurnCompleteNudgesImmediatelyInsteadOfStalling(t *testing.T) {
+	drv := newFakeDriver()
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			LayerUsed:     "CG",
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameNoChange,
+				PNGs:   [][]byte{[]byte("stall-no-change-jpeg")},
+			},
+		}, nil
+	}
+
+	dialer := &fakeLiveDialer{}
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeSilent}, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Finish Song Maker"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "click-1",
+			Name: "click",
+			Args: map[string]any{"x": 200, "y": 200},
+		}},
+	}
+	sess.waitFor(t, "click response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 1 })
+	collector.waitForCount(t, "chunk_done", 1)
+
+	sess.eventsCh <- LiveServerEvent{
+		ToolCalls: []LiveToolCall{{
+			ID:   "done-hold-1",
+			Name: "done",
+			Args: map[string]any{"summary": "done"},
+		}},
+	}
+	sess.waitFor(t, "hold_done response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+	collector.waitForCount(t, "chunk_done", 2)
+
+	sess.eventsCh <- LiveServerEvent{TurnComplete: true}
+	sess.waitFor(t, "post-tool continuation nudge", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 2 })
+
+	sess.mu.Lock()
+	nudgeText := sess.initialTurns[1].Text
+	sess.mu.Unlock()
+	if !strings.Contains(nudgeText, "Finish Song Maker") {
+		t.Fatalf("expected continuation nudge with goal, got %q", nudgeText)
+	}
+}
+
+func TestAXButtonPressNotMarkedDeadClickOnLowPixelDiff(t *testing.T) {
+	drv := newFakeDriver()
+	drv.executeHook = func(_ context.Context, req ExecuteChunkRequest) (ChunkResult, error) {
+		return ChunkResult{
+			ChunkID:       req.ChunkID,
+			ExecutedCount: len(req.Actions),
+			LayerUsed:     "AX",
+			Frame: FrameBundle{
+				Width:  1280,
+				Height: 800,
+				Status: FrameNoChange,
+				PNGs:   [][]byte{[]byte("tiny-ax-button-diff-jpeg")},
+			},
+		}, nil
+	}
+
+	dialer := &fakeLiveDialer{}
+	collector := newEventCollector()
+	orch := NewOrchestrator(dialer, drv, LiveConfig{APIKey: "test-key", Mode: LiveModeSilent}, collector.record)
+	defer orch.Close()
+
+	if err := orch.SubmitInstruction("Cycle instrument to Synth"); err != nil {
+		t.Fatalf("SubmitInstruction: %v", err)
+	}
+	sess := dialer.latestSession()
+	sess.waitFor(t, "initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+
+	for i := 1; i <= 4; i++ {
+		sess.eventsCh <- LiveServerEvent{
+			ToolCalls: []LiveToolCall{{
+				ID:   fmt.Sprintf("ax-click-%d", i),
+				Name: "click",
+				Args: map[string]any{"x": 228, "y": 746},
+			}},
+		}
+		sess.waitFor(t, fmt.Sprintf("ax click %d response", i), func(s *fakeLiveSession) bool { return len(s.toolResps) == i })
+		collector.waitForCount(t, "chunk_done", i)
+	}
+
+	drv.mu.Lock()
+	executed := len(drv.chunks)
+	drv.mu.Unlock()
+	if executed != 4 {
+		t.Fatalf("expected all 4 AX button clicks to execute without dead-click refusal, got %d", executed)
 	}
 }

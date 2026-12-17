@@ -67,6 +67,12 @@ func (g *taskGuard) OnToolDispatched() {
 	g.cont = contIdle
 }
 
+func (g *taskGuard) ExpectNextAction() {
+	if g.goal != "" {
+		g.cont = contAwaitingAction
+	}
+}
+
 func (g *taskGuard) OnStepOutcome(uncertain bool) {
 	g.uncertain = uncertain
 }
