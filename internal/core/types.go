@@ -5,12 +5,10 @@ import "context"
 type FrameStatus string
 
 const (
-	FrameStatic          FrameStatus = "STATIC"
-	FrameDynamic         FrameStatus = "DYNAMIC"
-	FrameTransient       FrameStatus = "TRANSIENT"
-	FrameNoChange        FrameStatus = "NO_CHANGE"
-	FrameZoomCrop        FrameStatus = "ZOOM_CROP"
-	FrameHumanIntervened FrameStatus = "HUMAN_INTERVENED"
+	FrameStatic   FrameStatus = "STATIC"
+	FrameDynamic  FrameStatus = "DYNAMIC"
+	FrameNoChange FrameStatus = "NO_CHANGE"
+	FrameZoomCrop FrameStatus = "ZOOM_CROP"
 )
 
 type FrameBundle struct {

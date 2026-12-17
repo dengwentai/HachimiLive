@@ -161,7 +161,6 @@ type OverallSummary struct {
 	NoChangeCount        int                 `json:"no_change_count"`
 	ParseEmptyCount      int                 `json:"parse_empty_count"`
 	HighRiskCount        int                 `json:"high_risk_count"`
-	TransientCount       int                 `json:"transient_count"`
 	DynamicCount         int                 `json:"dynamic_count"`
 	LengthTruncCount     int                 `json:"length_trunc_count"`
 	DSMLLeakCount        int                 `json:"dsml_leak_count"`
@@ -1415,7 +1414,7 @@ func computeSummary(results []TaskResult, totalWallMs int64, runs int) OverallSu
 	hardHoldoutSlice := computeSliceSummary("hard_holdout", results, runs)
 	frontierDevSlice := computeSliceSummary("frontier_dev", results, runs)
 	frontierHoldoutSlice := computeSliceSummary("frontier_holdout", results, runs)
-	transient, dynamic, lengthTrunc, dsmlLeaks, batchAborts := countFrameStatuses(results)
+	dynamic, lengthTrunc, dsmlLeaks, batchAborts := countFrameStatuses(results)
 
 	summary.Total = len(results)
 	summary.Passed = allSlice.TrialsPassed
@@ -1429,7 +1428,6 @@ func computeSummary(results []TaskResult, totalWallMs int64, runs int) OverallSu
 	summary.EffectiveInputTokens = allSlice.EffectiveInputTokens
 	summary.EffTokensPerPass = allSlice.EffTokensPerPass
 	summary.FailureBuckets = allSlice.FailureBuckets
-	summary.TransientCount = transient
 	summary.DynamicCount = dynamic
 	summary.LengthTruncCount = lengthTrunc
 	summary.DSMLLeakCount = dsmlLeaks
@@ -1629,9 +1627,9 @@ func printSummaryTable(results []TaskResult, summary OverallSummary) {
 	fmt.Printf("Tokens & Live Channels:  PromptTok=%d  RespTok=%d  EffTok/Pass=%.0f  VideoFrames=%d  AudioBytesLeaked=%d\n",
 		summary.TotalPromptTokens, summary.TotalResponseTokens, summary.EffTokensPerPass,
 		summary.TotalVideoFrames, summary.TotalAudioBytesOut)
-	fmt.Printf("Signals:                 NoChange=%d  ParseEmpty=%d  BatchAbort=%d  Transient=%d  Dynamic=%d\n",
+	fmt.Printf("Signals:                 NoChange=%d  ParseEmpty=%d  BatchAbort=%d  Dynamic=%d\n",
 		summary.NoChangeCount, summary.ParseEmptyCount, summary.BatchAbortCount,
-		summary.TransientCount, summary.DynamicCount)
+		summary.DynamicCount)
 	if len(summary.FailureBuckets) > 0 {
 		fmt.Printf("Failure Taxonomy:        %v\n", summary.FailureBuckets)
 	}

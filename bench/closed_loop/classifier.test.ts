@@ -36,7 +36,7 @@ describe("shared classifier replay fixtures", () => {
     });
   }
 
-  test("monotonic two-step transition is STATIC not TRANSIENT", () => {
+  test("monotonic two-step transition is STATIC single frame", () => {
     const base = makeFrame(0, 900, 100);
     const window = [
       makeFrame(1, 1000, 160),

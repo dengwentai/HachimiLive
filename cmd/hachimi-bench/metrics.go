@@ -316,12 +316,9 @@ func computeSliceSummary(sliceName string, results []TaskResult, runs int) Slice
 	return s
 }
 
-func countFrameStatuses(results []TaskResult) (transient, dynamic, lengthTrunc, dsmlLeaks, batchAborts int) {
+func countFrameStatuses(results []TaskResult) (dynamic, lengthTrunc, dsmlLeaks, batchAborts int) {
 	for _, r := range results {
 		for _, tr := range r.TurnRecords {
-			if tr.PostFrameStatus == core.FrameTransient {
-				transient++
-			}
 			if tr.PostFrameStatus == core.FrameDynamic {
 				dynamic++
 			}

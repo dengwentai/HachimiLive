@@ -1276,7 +1276,7 @@ func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
 	orch := NewOrchestrator(dialer, drv, DefaultLiveConfig(), collector.record)
 	defer orch.Close()
 
-	if err := orch.SubmitInstruction("Click canvas and watch transient toast"); err != nil {
+	if err := orch.SubmitInstruction("Click canvas and watch dynamic animation"); err != nil {
 		t.Fatalf("SubmitInstruction: %v", err)
 	}
 	sess := dialer.latestSession()
@@ -1326,8 +1326,8 @@ func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
 			Frame: FrameBundle{
 				Width:  1280,
 				Height: 800,
-				Status: FrameTransient,
-				PNGs:   [][]byte{[]byte("toast-peak-frame"), []byte("toast-settled-frame")},
+				Status: FrameDynamic,
+				PNGs:   [][]byte{[]byte("dynamic-t400-frame"), []byte("dynamic-latest-frame")},
 			},
 		}, nil
 	}
@@ -1335,18 +1335,18 @@ func TestStreamNativeNoChangeDedupAndMultiFrameTemporalDelivery(t *testing.T) {
 
 	sess.eventsCh <- LiveServerEvent{
 		ToolCalls: []LiveToolCall{{
-			ID:   "tr-2",
+			ID:   "dyn-2",
 			Name: "click",
 			Args: map[string]any{"x": 500, "y": 500},
 		}},
 	}
-	sess.waitFor(t, "TRANSIENT multi-frame response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
+	sess.waitFor(t, "DYNAMIC multi-frame response", func(s *fakeLiveSession) bool { return len(s.toolResps) == 2 })
 
 	sess.mu.Lock()
-	trResp := sess.toolResps[1][0]
+	dynResp := sess.toolResps[1][0]
 	sess.mu.Unlock()
-	if len(trResp.JPEGs) != 2 || string(trResp.JPEGs[0]) != "toast-peak-frame" || string(trResp.JPEGs[1]) != "toast-settled-frame" {
-		t.Fatalf("TRANSIENT must deliver both temporal keyframes, got %q", trResp.JPEGs)
+	if len(dynResp.JPEGs) != 2 || string(dynResp.JPEGs[0]) != "dynamic-t400-frame" || string(dynResp.JPEGs[1]) != "dynamic-latest-frame" {
+		t.Fatalf("DYNAMIC must deliver both temporal keyframes, got %q", dynResp.JPEGs)
 	}
 }
 

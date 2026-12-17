@@ -66,7 +66,7 @@ struct FrameClassifierTests {
             seq: 105,
             width: 1280,
             height: 800,
-            status: FrameStatus.transient.rawValue,
+            status: FrameStatus.dynamic.rawValue,
             diffRatio: 0.025,
             timestampsMs: [1000, 1300]
         )
@@ -134,8 +134,8 @@ struct FrameClassifierTests {
         #expect(result.timestampsMs == [1066, 1462])
     }
 
-    @Test("FrameStateClassifier classifies TRANSIENT when mid-window toast spikes and disappears")
-    func classifierTransient() {
+    @Test("FrameStateClassifier classifies mid-window spike-and-revert as NO_CHANGE with 1 frame")
+    func classifierSpikeAndRevertNoChange() {
         let classifier = FrameStateClassifier()
         let baseGrid = makeGrid(fill: 80)
         let toastGrid = makeGrid(fill: 80, edits: makeBlockEdits(start: 500, count: 80, value: 240))
@@ -151,11 +151,11 @@ struct FrameClassifierTests {
         ]
 
         let result = classifier.classify(baseline: baseline, window: window)
-        #expect(result.status == .transient)
-        #expect(result.selectedFrames.count == 2)
-        #expect(result.selectedFrames[0].seq == 3)
-        #expect(result.selectedFrames[1].seq == 7)
-        #expect(result.timestampsMs == [2100, 2266])
+        #expect(result.status == .noChange)
+        #expect(result.selectedFrames.count == 1)
+        #expect(result.selectedFrames[0].seq == 7)
+        #expect(result.timestampsMs == [2266])
+        #expect(result.diffRatio == 0.0)
     }
 
     @Test("FrameStateClassifier classifies NO_CHANGE on flat frames")

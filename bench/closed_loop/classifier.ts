@@ -5,14 +5,13 @@ export const GRID_CELLS = GRID_W * GRID_H;
 export const PIXEL_DELTA_THRESHOLD = 12;
 export const STABLE_THRESHOLD = 0.0005;
 export const ACTIVE_THRESHOLD = 0.0015;
-export const TRANSIENT_THRESHOLD = 0.005;
 export const STABLE_FRAME_COUNT = 3;
 export const DYNAMIC_LOOKBACK_MS = 400;
 
 export const RING_MAX_CAPACITY = 60;
 export const RING_MAX_AGE_MS = 2000;
 
-export type FrameStatus = "STATIC" | "DYNAMIC" | "TRANSIENT" | "NO_CHANGE" | "ZOOM_CROP";
+export type FrameStatus = "STATIC" | "DYNAMIC" | "NO_CHANGE" | "ZOOM_CROP";
 
 export interface RingFrame<T> {
   seq: number;
@@ -128,11 +127,9 @@ export function classify<T>(baseline: RingFrame<T>, window: RingFrame<T>[]): Cla
   const finalDiff = diffRatio(baseline.grid, latest.grid, mask);
 
   let maxBaseDiff = 0;
-  let onsetIdx = -1;
   for (let i = 0; i < window.length; i++) {
     const d = diffRatio(baseline.grid, window[i].grid, mask);
     if (d > maxBaseDiff) maxBaseDiff = d;
-    if (onsetIdx < 0 && d >= ACTIVE_THRESHOLD) onsetIdx = i;
   }
 
   const stepDiffs: number[] = [];
@@ -167,25 +164,8 @@ export function classify<T>(baseline: RingFrame<T>, window: RingFrame<T>[]): Cla
     return { status: "DYNAMIC", diffRatio: Math.max(finalDiff, maxStepDiff), selected };
   }
 
-  if (window.length >= 3) {
-    const start = onsetIdx >= 0 ? onsetIdx : 0;
-    let bestScore = -1;
-    let bestPeak = -1;
-    for (let i = start; i < window.length - 1; i++) {
-      const fromBase = diffRatio(baseline.grid, window[i].grid, mask);
-      const fromLatest = diffRatio(window[i].grid, latest.grid, mask);
-      // Require true spike-and-revert so monotonic A->B->C transitions don't false-trigger TRANSIENT
-      if (fromBase > TRANSIENT_THRESHOLD && fromLatest > TRANSIENT_THRESHOLD && finalDiff < fromBase * 0.5) {
-        const score = Math.min(fromBase, fromLatest);
-        if (score > bestScore) {
-          bestScore = score;
-          bestPeak = i;
-        }
-      }
-    }
-    if (bestPeak >= 0) {
-      return { status: "TRANSIENT", diffRatio: Math.max(finalDiff, bestScore), selected: [window[bestPeak], latest] };
-    }
+  if (finalDiff < ACTIVE_THRESHOLD) {
+    return { status: "NO_CHANGE", diffRatio: finalDiff, selected: [latest] };
   }
 
   return { status: "STATIC", diffRatio: finalDiff, selected: [latest] };

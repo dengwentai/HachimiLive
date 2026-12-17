@@ -40,7 +40,7 @@
       "expected_frame_count": 1
     },
     {
-      "name": "transient_toast_spike_and_revert",
+      "name": "spike_and_revert_is_no_change",
       "baseline_fill": 50,
       "frames": [
         { "timestamp_ms": 1000, "fill": 50, "patches": [{ "start": 200, "len": 120, "value": 230 }] },
@@ -48,8 +48,8 @@
         { "timestamp_ms": 1083, "fill": 50 },
         { "timestamp_ms": 1116, "fill": 50 }
       ],
-      "expected_status": "TRANSIENT",
-      "expected_frame_count": 2
+      "expected_status": "NO_CHANGE",
+      "expected_frame_count": 1
     },
     {
       "name": "dynamic_continuous_streaming",

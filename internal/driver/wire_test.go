@@ -226,7 +226,7 @@ func TestSidecarDriverPipeMultiplexingAndEvents(t *testing.T) {
 	if err := sendToDriver(WireHeader{
 		Kind:         KindEvent,
 		Method:       "watch_event",
-		Params:       json.RawMessage(`{"seq":101,"status":"TRANSIENT","timestamps_ms":[10,210]}`),
+		Params:       json.RawMessage(`{"seq":101,"status":"DYNAMIC","timestamps_ms":[10,210]}`),
 		FrameLengths: []int{4, 4},
 	}, []byte("aaaaBBBB")); err != nil {
 		t.Fatalf("send watch_event: %v", err)
@@ -300,7 +300,7 @@ func TestSidecarDriverPipeMultiplexingAndEvents(t *testing.T) {
 
 	select {
 	case wf := <-watchCh:
-		if wf.Seq != 101 || wf.Status != core.FrameTransient || len(wf.PNGs) != 2 || string(wf.PNGs[1]) != "BBBB" {
+		if wf.Seq != 101 || wf.Status != core.FrameDynamic || len(wf.PNGs) != 2 || string(wf.PNGs[1]) != "BBBB" {
 			t.Errorf("unexpected watch_event frame: %+v", wf)
 		}
 	case <-time.After(2 * time.Second):

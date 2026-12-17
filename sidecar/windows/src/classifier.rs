@@ -7,7 +7,6 @@ pub const GRID_CELLS: usize = GRID_W * GRID_H;
 pub const PIXEL_DELTA_THRESHOLD: u8 = 12;
 pub const STABLE_THRESHOLD: f64 = 0.0005;
 pub const ACTIVE_THRESHOLD: f64 = 0.0015;
-pub const TRANSIENT_THRESHOLD: f64 = 0.005;
 pub const STABLE_FRAME_COUNT: usize = 3;
 pub const EARLY_SETTLE_STABLE_FRAMES: usize = 2;
 pub const DYNAMIC_LOOKBACK_MS: i64 = 400;
@@ -19,7 +18,6 @@ pub const RING_MAX_AGE_MS: i64 = 2_000;
 pub enum FrameStatus {
     Static,
     Dynamic,
-    Transient,
     NoChange,
     ZoomCrop,
 }
@@ -29,7 +27,6 @@ impl FrameStatus {
         match self {
             FrameStatus::Static => "STATIC",
             FrameStatus::Dynamic => "DYNAMIC",
-            FrameStatus::Transient => "TRANSIENT",
             FrameStatus::NoChange => "NO_CHANGE",
             FrameStatus::ZoomCrop => "ZOOM_CROP",
         }
@@ -310,14 +307,10 @@ pub fn classify<T: Clone>(
     let final_diff = diff_ratio_masked(&baseline.grid, &latest.grid, Some(&mask));
 
     let mut max_base_diff = 0.0f64;
-    let mut onset_idx: Option<usize> = None;
-    for (idx, f) in window.iter().enumerate() {
+    for f in window {
         let d = diff_ratio_masked(&baseline.grid, &f.grid, Some(&mask));
         if d > max_base_diff {
             max_base_diff = d;
-        }
-        if onset_idx.is_none() && d >= ACTIVE_THRESHOLD {
-            onset_idx = Some(idx);
         }
     }
 
@@ -370,31 +363,6 @@ pub fn classify<T: Clone>(
             diff_ratio: final_diff.max(max_step_diff),
             selected,
         };
-    }
-
-    if window.len() >= 3 {
-        let start = onset_idx.unwrap_or(0);
-        let mut best_peak: Option<(f64, usize)> = None;
-        for i in start..(window.len() - 1) {
-            let from_base = diff_ratio_masked(&baseline.grid, &window[i].grid, Some(&mask));
-            let from_latest = diff_ratio_masked(&window[i].grid, &latest.grid, Some(&mask));
-            if from_base > TRANSIENT_THRESHOLD
-                && from_latest > TRANSIENT_THRESHOLD
-                && final_diff < from_base * 0.5
-            {
-                let score = from_base.min(from_latest);
-                if best_peak.map_or(true, |(s, _)| score > s) {
-                    best_peak = Some((score, i));
-                }
-            }
-        }
-        if let Some((score, peak_idx)) = best_peak {
-            return Classification {
-                status: FrameStatus::Transient,
-                diff_ratio: final_diff.max(score),
-                selected: vec![window[peak_idx].clone(), latest.clone()],
-            };
-        }
     }
 
     if final_diff < ACTIVE_THRESHOLD {
@@ -496,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_transient_flash_and_keeps_peak_plus_latest() {
+    fn spike_and_revert_falls_back_to_no_change_single_frame() {
         let base = solid_frame(1, 1000, 100);
         let window = vec![
             solid_frame(2, 1040, 220),
@@ -505,10 +473,9 @@ mod tests {
             solid_frame(5, 1160, 100),
         ];
         let res = classify(&base, &window);
-        assert_eq!(res.status, FrameStatus::Transient);
-        assert_eq!(res.selected.len(), 2);
-        assert_eq!(res.selected[0].seq, 2);
-        assert_eq!(res.selected[1].seq, 5);
+        assert_eq!(res.status, FrameStatus::NoChange);
+        assert_eq!(res.selected.len(), 1);
+        assert_eq!(res.selected[0].seq, 5);
     }
 
     #[test]

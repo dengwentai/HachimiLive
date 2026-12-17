@@ -1062,7 +1062,6 @@ public struct PortalCursorEvent: Codable, Sendable, Equatable {
 public enum FrameStatus: String, Codable, Sendable, Equatable {
     case `static` = "STATIC"
     case dynamic = "DYNAMIC"
-    case transient = "TRANSIENT"
     case noChange = "NO_CHANGE"
     case zoomCrop = "ZOOM_CROP"
 }
@@ -1152,14 +1151,12 @@ public struct FrameStateClassifier: Sendable {
     public static let pixelDeltaThreshold = 12
     public static let stableThreshold = 0.0005
     public static let activeThreshold = 0.0015
-    public static let transientThreshold = 0.005
     public static let stableFrameCount = 2
     public static let dynamicLookbackMs: Int64 = 400
 
     public let pixelDeltaThreshold: Int
     public let stableThreshold: Double
     public let activeThreshold: Double
-    public let transientThreshold: Double
     public let stableFrameCount: Int
     public let dynamicLookbackMs: Int64
 
@@ -1167,14 +1164,12 @@ public struct FrameStateClassifier: Sendable {
         pixelDeltaThreshold: Int = FrameStateClassifier.pixelDeltaThreshold,
         stableThreshold: Double = FrameStateClassifier.stableThreshold,
         activeThreshold: Double = FrameStateClassifier.activeThreshold,
-        transientThreshold: Double = FrameStateClassifier.transientThreshold,
         stableFrameCount: Int = FrameStateClassifier.stableFrameCount,
         dynamicLookbackMs: Int64 = FrameStateClassifier.dynamicLookbackMs
     ) {
         self.pixelDeltaThreshold = pixelDeltaThreshold
         self.stableThreshold = stableThreshold
         self.activeThreshold = activeThreshold
-        self.transientThreshold = transientThreshold
         self.stableFrameCount = stableFrameCount
         self.dynamicLookbackMs = dynamicLookbackMs
     }
@@ -1412,31 +1407,6 @@ public struct FrameStateClassifier: Sendable {
         }
 
         let finalDiff = baselineDiffs.last ?? peakBaselineDiff
-        let scanStart = onsetIndex ?? 0
-        var bestTransientIndex: Int?
-        var bestTransientScore = 0.0
-        for i in scanStart..<(window.count - 1) {
-            let fromBase = baselineDiffs[i]
-            let fromLatest = diffRatio(window[i].grid, latest.grid, maskedCells: mask)
-            if fromBase > transientThreshold && fromLatest > transientThreshold && finalDiff < fromBase * 0.5 {
-                let score = min(fromBase, fromLatest)
-                if score > bestTransientScore {
-                    bestTransientScore = score
-                    bestTransientIndex = i
-                }
-            }
-        }
-
-        if let peakIdx = bestTransientIndex {
-            let peakFrame = window[peakIdx]
-            return ClassificationResult(
-                status: .transient,
-                selectedFrames: [peakFrame, latest],
-                diffRatio: baselineDiffs[peakIdx],
-                timestampsMs: [peakFrame.timestampMs, latest.timestampMs]
-            )
-        }
-
         if finalDiff < activeThreshold {
             return ClassificationResult(
                 status: .noChange,
