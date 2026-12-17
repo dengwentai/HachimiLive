@@ -99,11 +99,30 @@ func (d *Dialer) Connect(ctx context.Context, params core.LiveConnectParams) (co
 		return nil, err
 	}
 
+	sess, err := d.connectOnce(ctx, wsURL, proxyURL, baseTLS, model, params, rKey, prevHandle)
+	if err != nil && prevHandle != "" && ctx.Err() == nil {
+		d.clearResumptionHandleIfEqual(rKey, prevHandle)
+		return d.connectOnce(ctx, wsURL, proxyURL, baseTLS, model, params, rKey, "")
+	}
+	return sess, err
+}
+
+func (d *Dialer) connectOnce(
+	ctx context.Context,
+	wsURL *url.URL,
+	proxyURL *url.URL,
+	baseTLS *tls.Config,
+	model string,
+	params core.LiveConnectParams,
+	rKey resumptionKey,
+	prevHandle string,
+) (core.LiveSession, error) {
 	useTLS := wsURL.Scheme == "wss"
 	tlsCfg := buildClientTLSConfig(baseTLS, wsURL.Hostname())
 	targetAddr := hostWithPort(wsURL, defaultPortForScheme(wsURL.Scheme))
 
 	var netConn net.Conn
+	var err error
 	if proxyURL != nil {
 		netConn, err = dialHTTPConnectTunnel(ctx, proxyURL, targetAddr, useTLS, tlsCfg)
 	} else if useTLS {

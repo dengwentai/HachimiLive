@@ -1987,7 +1987,16 @@ public final class HybridExecutor: @unchecked Sendable {
                 _ = await ensureAppFrontmost(pid: prevPID, preferAX: true)
                 windowManager.raiseFrontWindow(pid: prevPID)
                 if waitForFocusSettle {
-                    try? await Task.sleep(for: .milliseconds(25))
+                    let switchedAtMs = FrameStream.nowMs()
+                    let targetFrameMs = switchedAtMs + 45
+                    let deadlineMs = switchedAtMs + 95
+                    while FrameStream.nowMs() < deadlineMs {
+                        if let latest = frameStream.latestFrame(), latest.timestampMs >= targetFrameMs {
+                            break
+                        }
+                        let remaining = Int(min(15, max(1, deadlineMs - FrameStream.nowMs())))
+                        try? await Task.sleep(for: .milliseconds(remaining))
+                    }
                 }
             }
         }

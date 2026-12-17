@@ -996,3 +996,83 @@ func TestDirectTLSAndHTTPConnectProxyTunnel(t *testing.T) {
 		t.Fatalf("Proxy-Authorization mismatch: got %q, want %q", gotAuth, wantAuth)
 	}
 }
+
+func TestDialerFallsBackToColdConnectOnStaleResumptionHandle(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		handles []string
+		connIdx int
+	)
+
+	srv := httptest.NewServer(websocket.Handler(func(ws *websocket.Conn) {
+		defer ws.Close()
+		var first map[string]any
+		if err := websocket.JSON.Receive(ws, &first); err != nil {
+			return
+		}
+		setup, _ := first["setup"].(map[string]any)
+		var gotHandle string
+		if sr, ok := setup["sessionResumption"].(map[string]any); ok {
+			gotHandle, _ = sr["handle"].(string)
+		}
+
+		mu.Lock()
+		idx := connIdx
+		connIdx++
+		handles = append(handles, gotHandle)
+		mu.Unlock()
+
+		if idx == 0 {
+			return
+		}
+
+		_ = websocket.JSON.Send(ws, map[string]any{"setupComplete": map[string]any{}})
+		var drain map[string]any
+		_ = websocket.JSON.Receive(ws, &drain)
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1alpha/ws"
+	dialer := NewDialer(core.LiveConfig{
+		APIKey: "test-key",
+		WSURL:  wsURL,
+	})
+	rKey := resumptionKey{
+		model: core.CanonicalLiveModel("gemini-4-live"),
+		mode:  core.LiveModeVoice,
+	}
+	dialer.setResumptionHandle(rKey, "stale-handle")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := dialer.Connect(ctx, core.LiveConnectParams{
+		Model: "gemini-4-live",
+		Mode:  core.LiveModeVoice,
+	})
+	if err != nil {
+		t.Fatalf("Connect with stale handle should fall back to cold connect, got err: %v", err)
+	}
+	defer sess.Close()
+
+	if ev := recvEvent(t, sess.Events()); !ev.SetupComplete {
+		t.Fatalf("expected SetupComplete after cold fallback, got %+v", ev)
+	}
+
+	mu.Lock()
+	gotHandles := append([]string(nil), handles...)
+	mu.Unlock()
+
+	if len(gotHandles) != 2 {
+		t.Fatalf("expected 2 WS attempts (stale + cold retry), got %d (%v)", len(gotHandles), gotHandles)
+	}
+	if gotHandles[0] != "stale-handle" {
+		t.Fatalf("attempt[0] handle = %q, want %q", gotHandles[0], "stale-handle")
+	}
+	if gotHandles[1] != "" {
+		t.Fatalf("attempt[1] handle = %q, want empty string", gotHandles[1])
+	}
+	if remaining := dialer.getResumptionHandle(rKey); remaining != "" {
+		t.Fatalf("stale handle was not cleared: got %q", remaining)
+	}
+}

@@ -1859,5 +1859,86 @@ func TestStandbyWaitScreenAndDoneAreIgnoredWithoutActiveTask(t *testing.T) {
 	}
 }
 
+func TestStandbyEOFTransitionsSilentlyWithoutErrorEvent(t *testing.T) {
+	dialer := &fakeLiveDialer{}
+	drv := newFakeDriver()
+	drv.captureJPEG = []byte("standby-eof-frame")
+	collector := newEventCollector()
+
+	cfg := DefaultLiveConfig()
+	cfg.Mode = LiveModeVoice
+	orch := NewOrchestrator(dialer, drv, cfg, collector.record)
+	defer orch.Close()
+
+	orch.WarmStart()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for (orch.State() != StateWatching || !orch.LiveConnected()) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if orch.State() != StateWatching || !orch.LiveConnected() {
+		t.Fatalf("WarmStart failed to enter StateWatching: state=%s connected=%v", orch.State(), orch.LiveConnected())
+	}
+	if orch.HasActiveTask() {
+		t.Fatal("HasActiveTask() = true during standby, want false")
+	}
+
+	standbySess := dialer.latestSession()
+	standbySess.eventsCh <- LiveServerEvent{Err: io.EOF}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for (orch.State() != StateIdle || orch.LiveConnected()) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if orch.State() != StateIdle {
+		t.Fatalf("State() after standby EOF = %s, want %s", orch.State(), StateIdle)
+	}
+	if orch.LiveConnected() {
+		t.Fatal("LiveConnected() = true after standby EOF, want false")
+	}
+	if dialer.count() != 1 {
+		t.Fatalf("standby EOF should not auto-reconnect, got %d dial attempts", dialer.count())
+	}
+
+	collector.mu.Lock()
+	for _, ev := range collector.events {
+		if ev.Type == "error" {
+			collector.mu.Unlock()
+			t.Fatalf("standby EOF emitted unexpected error event: %+v", ev)
+		}
+	}
+	collector.mu.Unlock()
+
+	if err := orch.SubmitInstruction("Play 2048"); err != nil {
+		t.Fatalf("SubmitInstruction after standby EOF: %v", err)
+	}
+	if dialer.count() != 2 {
+		t.Fatalf("expected second session after SubmitInstruction, got %d", dialer.count())
+	}
+	activeSess := dialer.latestSession()
+	activeSess.waitFor(t, "active initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+	if orch.State() != StateThinking || !orch.HasActiveTask() {
+		t.Fatalf("expected StateThinking with active task, got state=%s active=%v", orch.State(), orch.HasActiveTask())
+	}
+
+	activeSess.eventsCh <- LiveServerEvent{Err: io.EOF}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for dialer.count() < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if dialer.count() != 3 {
+		t.Fatalf("active-task EOF should trigger recoverActiveSession reconnect, got %d dial attempts", dialer.count())
+	}
+	recoveredSess := dialer.latestSession()
+	recoveredSess.waitFor(t, "recovered initial turn", func(s *fakeLiveSession) bool { return len(s.initialTurns) == 1 })
+	recoveredSess.mu.Lock()
+	recoveredText := recoveredSess.initialTurns[0].Text
+	recoveredSess.mu.Unlock()
+	if !strings.Contains(recoveredText, "Session reconnected. Continue from current screen:") {
+		t.Fatalf("expected recovery prompt on reconnected session, got %q", recoveredText)
+	}
+}
+
 
 

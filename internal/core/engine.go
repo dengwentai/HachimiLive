@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"runtime"
 	"strconv"
@@ -1117,7 +1118,7 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 
 	if ev.Err != nil {
 		var chunkToCancel uint64
-		var errEv *OrchestratorEvent
+		var postEv *OrchestratorEvent
 		shouldRecover := false
 		o.mu.Lock()
 		if !o.closed && o.sessionGen == sessGen {
@@ -1126,18 +1127,24 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 				o.session = nil
 				o.sessionHasVideoFrame = false
 			}
-			if o.hasActiveTask && (o.state == StateThinking || o.state == StateActing) && o.reconnectAttempts < maxAutoReconnects {
+			if o.hasActiveTask && (o.state == StateThinking || o.state == StateActing || o.state == StateWatching) && o.reconnectAttempts < maxAutoReconnects {
 				o.reconnectAttempts++
 				o.frameEpoch++
 				o.state = StateThinking
 				shouldRecover = true
+			} else if !o.hasActiveTask && (errors.Is(ev.Err, io.EOF) || errors.Is(ev.Err, io.ErrUnexpectedEOF)) {
+				if o.state != StateHumanActive {
+					o.state = StateIdle
+				}
+				e := o.snapshotEventLocked("state")
+				postEv = &e
 			} else {
 				if o.state != StateHumanActive {
 					o.state = StateIdle
 				}
 				e := o.snapshotEventLocked("error")
 				e.Message = ev.Err.Error()
-				errEv = &e
+				postEv = &e
 			}
 		}
 		o.mu.Unlock()
@@ -1147,8 +1154,8 @@ func (o *Orchestrator) handleServerEvent(sess LiveSession, sessGen uint64, ev Li
 			go o.recoverActiveSession()
 			return false
 		}
-		if errEv != nil {
-			o.deliverEvent(*errEv)
+		if postEv != nil {
+			o.deliverEvent(*postEv)
 		}
 		return false
 	}
